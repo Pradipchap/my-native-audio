@@ -1,0 +1,17 @@
+{
+  "cxxNamespace": ["mynativeaudio"],
+  "ios": {
+    "iosModuleName": "MyNativeAudio"
+  },
+  "android": {
+    "androidNamespace": ["mynativeaudio"],
+    "androidCxxLibName": "mynativeaudio"
+  },
+  "autolinking": {
+    "MyNativeAudio": {
+      "swift": "MyNativeAudio",
+      "kotlin": "MyNativeAudio"
+    }
+  },
+  "ignorePaths": ["node_modules"]
+}
