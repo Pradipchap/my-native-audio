@@ -43,7 +43,7 @@ function X() {
   const { data } = useQuery({
     queryKey: ['tracks'],
     queryFn: async () => {
-      const response = await axios.get('https://192.168.100.75:3456/tracks/');
+      const response = await axios.get('https://192.168.100.73:3456/tracks/');
       return response.data;
     },
   });
