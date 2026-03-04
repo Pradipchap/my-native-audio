@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   View,
   StyleSheet,
@@ -8,12 +8,11 @@ import {
 } from 'react-native';
 
 import {
-  play,
   duration,
   currentTime,
   isPlaying,
-  loadQueue,
   seek,
+  play,
 } from 'react-native-my-native-audio';
 import {
   QueryClient,
@@ -22,9 +21,22 @@ import {
 } from '@tanstack/react-query';
 import axios from 'axios';
 import MusicCard from './components/MusicCardActions';
+import { BottomSheet } from './components/bottom-sheet';
+import { MiniPlayer } from './components/floating-mini-player';
+import {
+  useGetCurrentTrack,
+  useGetIsPlaying,
+  useSetPlayer,
+} from './store/audioStore';
+import { useAudioPlayer } from './hooks/use-audio-player';
 
 const client = new QueryClient();
 function X() {
+  const set = useSetPlayer();
+  const loadedRef = useRef(false);
+  const { loadQueue, playTrack } = useAudioPlayer();
+  const currentTrackPlaying = useGetIsPlaying();
+  const currentTrack = useGetCurrentTrack();
   const [time, setTime] = useState(0);
   const [total, setTotal] = useState(0);
   const [playing, setIsPlaying] = useState(false);
@@ -55,12 +67,13 @@ function X() {
   }, []);
 
   useEffect(() => {
-    if (data?.tracks) {
-      console.log('loaded');
-      loadQueue(data?.tracks?.map((item: any) => item.url));
+    if (data?.tracks && loadedRef.current === false) {
+      loadQueue(data?.tracks);
+      loadedRef.current = true;
+      play();
+      set({ currentTrack: data.tracks[0], isPlaying: true });
     }
   }, [data]);
-
   return (
     <View style={styles.container}>
       <Text>
@@ -78,15 +91,19 @@ function X() {
         showsVerticalScrollIndicator={false}
         data={data?.tracks || []}
         keyExtractor={(item) => item.id}
-        renderItem={({ item }) => (
-          <MusicCard
-            onPress={() => {
-              play();
-            }}
-            onActionPress={() => {}}
-            {...item}
-          />
-        )}
+        renderItem={({ item }) => {
+          // console.log('state', item.id === currentTrackPlaying.id);
+          return (
+            <MusicCard
+              isPlaying={currentTrackPlaying && currentTrack?.id === item?.id}
+              onPress={() => {
+                playTrack(item);
+              }}
+              onActionPress={() => {}}
+              {...item}
+            />
+          );
+        }}
       />
     </View>
   );
@@ -95,6 +112,8 @@ export default function App() {
   return (
     <QueryClientProvider client={client}>
       <X />
+      <BottomSheet />
+      <MiniPlayer />
     </QueryClientProvider>
   );
 }
