@@ -7,7 +7,7 @@ import {
   TouchableOpacity,
 } from 'react-native';
 
-import {
+import MyNativeAudioHybridObject, {
   duration,
   currentTime,
   isPlaying,
@@ -34,7 +34,7 @@ const client = new QueryClient();
 function X() {
   const set = useSetPlayer();
   const loadedRef = useRef(false);
-  const { loadQueue, playTrack } = useAudioPlayer();
+  const { loadQueue, playTrack, handleAutoNext } = useAudioPlayer();
   const currentTrackPlaying = useGetIsPlaying();
   const currentTrack = useGetCurrentTrack();
   const [time, setTime] = useState(0);
@@ -43,7 +43,7 @@ function X() {
   const { data } = useQuery({
     queryKey: ['tracks'],
     queryFn: async () => {
-      const response = await axios.get('https://192.168.100.73:3456/tracks/');
+      const response = await axios.get('https://192.168.100.75:3456/tracks/');
       return response.data;
     },
   });
@@ -74,6 +74,17 @@ function X() {
       set({ currentTrack: data.tracks[0], isPlaying: true });
     }
   }, [data]);
+
+  useEffect(() => {
+    const onSubscribe = MyNativeAudioHybridObject.onTrackEnd(() => {
+      console.log('ended');
+      handleAutoNext();
+    });
+    return () => {
+      onSubscribe();
+    };
+  }, []);
+
   return (
     <View style={styles.container}>
       <Text>
@@ -82,7 +93,7 @@ function X() {
       </Text>
       <TouchableOpacity
         onPress={() => {
-          seek(duration() - 10);
+          seek(duration() - 1);
         }}
       >
         <Text>Skip to end</Text>

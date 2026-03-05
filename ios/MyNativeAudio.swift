@@ -3,13 +3,24 @@ import AVFoundation
 import MediaPlayer
 
 class MyNativeAudio: HybridMyNativeAudioSpec {
-
     static let shared = MyNativeAudio()
+    private var trackEndListeners: [UUID: () -> Void] = [:]
 
     private var queuePlayer: AVQueuePlayer = AVQueuePlayer()
     private var tracks: [URL] = []
     private var currentIndex: Double = 0
     private var timeObserver: Any?
+
+   public func onTrackEnd(callback: @escaping () -> Void) -> (() -> Void) {
+        let id = UUID()
+        trackEndListeners[id] = callback
+
+        // Return cleanup function
+        return { [weak self] in
+            self?.trackEndListeners.removeValue(forKey: id)
+        }
+    }
+
 
     public override init() {
         super.init()
@@ -74,6 +85,10 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     @objc private func trackDidFinish(notification: Notification) {
         currentIndex += 1
+        let index = currentIndex
+        DispatchQueue.main.async { [weak self] in
+            self?.trackEndListeners.values.forEach { $0() }
+        }
     }
 
     // MARK: - Queue Management

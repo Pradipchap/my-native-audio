@@ -66,7 +66,12 @@ export function useAudioPlayer() {
     set({ currentTrack: track });
     console.log('track', track?.title);
     next();
-    // play();
+    play();
+  };
+  const handleAutoNext = () => {
+    const track = nextState();
+    set({ currentTrack: track });
+    console.log('track', track?.title);
   };
 
   const handlePrev = () => {
@@ -87,6 +92,7 @@ export function useAudioPlayer() {
   };
 
   return {
+    handleAutoNext,
     playTrack,
     pauseTrack,
     togglePlayPause,

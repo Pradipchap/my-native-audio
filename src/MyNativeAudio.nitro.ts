@@ -14,4 +14,10 @@ export interface MyNativeAudio
   duration(): number;
   currentTime(): number;
   currentIndexValue(): number;
+
+  //event methods
+
+  onTrackEnd(callback: () => void): () => void;
+
+  onStateChange(callback: () => void): void;
 }

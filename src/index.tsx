@@ -46,3 +46,9 @@ export function next() {
 export function prev() {
   MyNativeAudioHybridObject.previous();
 }
+
+export function onStateChanged(callback: () => void) {
+  return MyNativeAudioHybridObject.onStateChange(callback);
+}
+
+export default MyNativeAudioHybridObject;
