@@ -15,9 +15,18 @@ export interface MyNativeAudio
   currentTime(): number;
   currentIndexValue(): number;
 
+  // MARK - Volume controls
+
+  setVolume(value: number): void;
+  volume(): number;
+  increaseVolume(step: number): void;
+  decreaseVolume(step: number): void;
+  mute(): void;
+  unmute(): void;
+  toggleMute(): void;
+  isMutedValue(): boolean;
+
   //event methods
 
   onTrackEnd(callback: () => void): () => void;
-
-  onStateChange(callback: () => void): void;
 }

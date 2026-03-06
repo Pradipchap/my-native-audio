@@ -10,6 +10,8 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     private var tracks: [URL] = []
     private var currentIndex: Double = 0
     private var timeObserver: Any?
+    private var previousVolume: Float = 1.0
+    private var isMuted: Bool = false
 
    public func onTrackEnd(callback: @escaping () -> Void) -> (() -> Void) {
         let id = UUID()
@@ -84,8 +86,8 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     }
 
     @objc private func trackDidFinish(notification: Notification) {
-        currentIndex += 1
-        let index = currentIndex
+        // currentIndex += 1
+        // let index = currentIndex
         DispatchQueue.main.async { [weak self] in
             self?.trackEndListeners.values.forEach { $0() }
         }
@@ -170,6 +172,57 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     public func currentIndexValue() -> Double {
         return currentIndex
     }
+
+    // MARK: - volume controls
+
+    // MARK: - Volume Controls
+
+public func setVolume(value: Double) {
+    let clamped = max(0.0, min(1.0, value))
+    queuePlayer.volume = Float(clamped)
+    
+    if clamped > 0 {
+        previousVolume = Float(clamped)
+        isMuted = false
+    }
+}
+
+public func volume() -> Double {
+    return Double(queuePlayer.volume)
+}
+
+public func increaseVolume(step: Double) {
+    let actualStep = step == 0 ? 0.1 : step
+    setVolume(value: Double(queuePlayer.volume) + actualStep)
+}
+
+public func decreaseVolume(step: Double ) {
+        let actualStep = step == 0 ? 0.1 : step
+    setVolume(value: Double(queuePlayer.volume) - actualStep)
+}
+
+public func mute() {
+    if !isMuted {
+        previousVolume = queuePlayer.volume
+        queuePlayer.volume = 0.0
+        isMuted = true
+    }
+}
+
+public func unmute() {
+    if isMuted {
+        queuePlayer.volume = previousVolume == 0 ? 1.0 : previousVolume
+        isMuted = false
+    }
+}
+
+public func toggleMute() {
+    isMuted ? unmute() : mute()
+}
+
+public func isMutedValue() -> Bool {
+    return isMuted
+}
 
     // MARK: - Observer
 

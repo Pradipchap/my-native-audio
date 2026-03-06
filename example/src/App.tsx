@@ -13,6 +13,9 @@ import MyNativeAudioHybridObject, {
   isPlaying,
   seek,
   play,
+  increaseVolume,
+  decreaseVolume,
+  toggleMute,
 } from 'react-native-my-native-audio';
 import {
   QueryClient,
@@ -91,6 +94,34 @@ function X() {
         isPlaying:{playing.toString()} currentTime: {time.toString()} duration:{' '}
         {total.toString()}
       </Text>
+      <TouchableOpacity
+        onPress={() => {
+          seek(duration() - 1);
+        }}
+      >
+        <Text>Skip to end</Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        onPress={() => {
+          increaseVolume();
+        }}
+      >
+        <Text>increase volume</Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        onPress={() => {
+          decreaseVolume();
+        }}
+      >
+        <Text>decrease volume</Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        onPress={() => {
+          toggleMute();
+        }}
+      >
+        <Text>toggle mute</Text>
+      </TouchableOpacity>
       <TouchableOpacity
         onPress={() => {
           seek(duration() - 1);

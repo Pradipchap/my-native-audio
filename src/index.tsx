@@ -47,8 +47,19 @@ export function prev() {
   MyNativeAudioHybridObject.previous();
 }
 
-export function onStateChanged(callback: () => void) {
-  return MyNativeAudioHybridObject.onStateChange(callback);
+export function increaseVolume(step?: number) {
+  MyNativeAudioHybridObject.increaseVolume(step || 0.1);
+}
+
+export function decreaseVolume(step?: number) {
+  MyNativeAudioHybridObject.decreaseVolume(step || 0.1);
+}
+export function getVolume() {
+  return MyNativeAudioHybridObject.volume();
+}
+
+export function toggleMute() {
+  MyNativeAudioHybridObject.toggleMute();
 }
 
 export default MyNativeAudioHybridObject;
