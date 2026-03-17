@@ -46,22 +46,7 @@ android {
     minSdkVersion getExtOrDefault("minSdkVersion")
     targetSdkVersion getExtOrDefault("targetSdkVersion")
 
-    externalNativeBuild {
-      cmake {
-        cppFlags "-frtti -fexceptions -Wall -fstack-protector-all"
-        arguments "-DANDROID_STL=c++_shared", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
-        abiFilters (*reactNativeArchitectures())
-
-        buildTypes {
-          debug {
-            cppFlags "-O1 -g"
-          }
-          release {
-            cppFlags "-O2"
-          }
-        }
-      }
-    }
+    
   }
 
   externalNativeBuild {
@@ -115,4 +100,9 @@ android {
 dependencies {
   implementation "com.facebook.react:react-android"
   implementation project(":react-native-nitro-modules")
+  implementation("androidx.media3:media3-exoplayer:1.9.2")
+  implementation "androidx.media3:media3-session:1.9.2"
+  implementation("androidx.media3:media3-exoplayer-dash:1.9.2")
+  implementation("androidx.media3:media3-ui:1.9.2")
+  implementation("androidx.media3:media3-ui-compose:1.9.2")
 }
