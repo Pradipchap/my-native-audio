@@ -1,0 +1,39 @@
+---
+description: Keep public API React Native Track Player (RNTP) compatible per COMPAT.md
+alwaysApply: true
+---
+
+# RNTP API Compatibility
+
+This library is an RNTP drop-in. Treat [`COMPAT.md`](COMPAT.md) as the source of truth for public surface.
+
+## Required
+
+- Prefer RNTP names, signatures, and semantics for anything exported for apps:
+  - Lifecycle: `setupPlayer`, `updateOptions`, `registerPlaybackService`
+  - Queue: `add`, `setQueue`, `remove`, `removeUpcomingTracks`, `move`, `reset`, `getQueue`, `getTrack`, `getActiveTrack`, `getActiveTrackIndex`
+  - Transport: `play`, `pause`, `stop`, `seekTo`, `skip`, `skipToNext`, `skipToPrevious`, `retry`
+  - State/metadata/events/hooks as listed in `COMPAT.md`
+- Keep import swap workable:
+
+```ts
+// apps should be able to swap with minimal changes
+import TrackPlayer, { Event, State } from 'react-native-my-native-audio';
+```
+
+- Native / internal improvements (e.g. `AVQueuePlayer`, ExoPlayer queues) must not break RNTP method names, return types, or event payloads.
+- New features that are not in RNTP go in **extensions** (`loadAlbum`, `loadHls`, `setTrackMap`, `seekToTrack`, `getTrackProgress`) — do not invent parallel RNTP-like names for the same job.
+
+## Do not
+
+- Rename or remove supported RNTP APIs without updating `COMPAT.md` and providing a migration path.
+- Change event names/payloads away from RNTP (`PlaybackActiveTrackChanged`, `PlaybackQueueEnded`, remote events, etc.).
+- Implement v1 out-of-scope items (Android Auto / CarPlay browse, Chromecast UI, DRM, download manager, sleep timer) unless explicitly requested and documented.
+- Autoresolve Metro `require()` asset numbers as URLs; prefer URI strings (document if stubbed).
+
+## When changing player code
+
+1. Check whether the API exists in stock RNTP → match it.
+2. If it’s an extension → keep it additive and call that out in `COMPAT.md`.
+3. If stubbed/limited → keep accepting the option; note limits in `COMPAT.md`.
+4. Update `COMPAT.md` whenever supported / stubbed / out-of-scope surface changes.
