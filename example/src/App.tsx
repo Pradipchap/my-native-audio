@@ -9,10 +9,9 @@ import {
 
 import MyNativeAudioHybridObject, {
   duration,
-  currentTime,
+  getActiveTrackIndex,
+  getTrackProgress,
   isPlaying,
-  seek,
-  play,
   increaseVolume,
   decreaseVolume,
   toggleMute,
@@ -32,123 +31,145 @@ import {
   useSetPlayer,
 } from './store/audioStore';
 import { useAudioPlayer } from './hooks/use-audio-player';
+import type { ITrack, TracksResponse } from '../types';
+import { toAlbumMetadata, toGaplessTracks, toUiTracks } from '../types';
+
+const API_BASE_URL = 'http://192.168.1.70:3456';
 
 const client = new QueryClient();
+
 function X() {
   const set = useSetPlayer();
   const loadedRef = useRef(false);
-  const { loadQueue, playTrack, handleAutoNext } = useAudioPlayer();
+  const uiTracksRef = useRef<ITrack[]>([]);
+  const { loadGaplessAlbum, playTrack, handleAutoNext } = useAudioPlayer();
   const currentTrackPlaying = useGetIsPlaying();
   const currentTrack = useGetCurrentTrack();
   const [time, setTime] = useState(0);
   const [total, setTotal] = useState(0);
   const [playing, setIsPlaying] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
   const { data } = useQuery({
     queryKey: ['tracks'],
     queryFn: async () => {
-      const response = await axios.get('https://192.168.8.20:3456/tracks/');
-      return response.data;
+      try {
+        const response = await axios.get<TracksResponse>(
+          `${API_BASE_URL}/tracks`
+        );
+        return response.data;
+      } catch (e: any) {
+        console.log('tracks fetch error:', e?.message);
+        throw e;
+      }
     },
   });
+
   useEffect(() => {
     const interval = setInterval(() => {
       try {
-        const current = currentTime();
-        const dur = duration();
+        const progress = getTrackProgress();
         const playState = isPlaying();
 
-        setTime(current);
-        setTotal(dur);
+        setTime(progress.position);
+        setTotal(progress.duration);
         setIsPlaying(playState);
       } catch (e) {
         console.log('Error fetching audio info:', e);
       }
-    }, 1000);
+    }, 500);
 
     return () => clearInterval(interval);
   }, []);
 
   useEffect(() => {
-    if (data?.tracks && loadedRef.current === false) {
-      loadQueue(data?.tracks);
-      loadedRef.current = true;
-      play();
-      set({ currentTrack: data.tracks[0], isPlaying: true });
+    if (!data?.tracks || loadedRef.current) return;
+
+    if (!data.hlsReady || !data.tracks.some((track) => track.hlsUrl)) {
+      setError(data.message ?? 'HLS streams are not ready on the server.');
+      return;
     }
-  }, [data]);
+
+    const uiTracks = toUiTracks(data.tracks, data.album);
+    uiTracksRef.current = uiTracks;
+
+    loadGaplessAlbum(
+      toAlbumMetadata(data.album, data.tracks),
+      toGaplessTracks(data.tracks, data.album),
+      uiTracks
+    );
+
+    loadedRef.current = true;
+  }, [data, loadGaplessAlbum, set]);
 
   useEffect(() => {
-    const onSubscribe = MyNativeAudioHybridObject.onTrackEnd(() => {
-      console.log('ended');
+    const unsubTrackEnd = MyNativeAudioHybridObject.onTrackEnd(() => {
       handleAutoNext();
     });
+
+    const unsubActiveTrack = MyNativeAudioHybridObject.onActiveTrackChanged(
+      () => {
+        const index = getActiveTrackIndex();
+        const track = uiTracksRef.current[index];
+        if (track) {
+          set({ currentTrack: track });
+        }
+      }
+    );
+
+    const unsubQueueEnded = MyNativeAudioHybridObject.onPlaybackQueueEnded(
+      () => {
+        set({ isPlaying: false });
+      }
+    );
+
     return () => {
-      onSubscribe();
+      unsubTrackEnd();
+      unsubActiveTrack();
+      unsubQueueEnded();
     };
-  }, []);
+  }, [handleAutoNext, set]);
+
+  if (error) {
+    return (
+      <View style={styles.container}>
+        <Text style={styles.error}>{error}</Text>
+      </View>
+    );
+  }
 
   return (
     <View style={styles.container}>
       <Text>
-        isPlaying:{playing.toString()} currentTime: {time.toString()} duration:{' '}
-        {total.toString()}
+        isPlaying:{playing.toString()} trackTime: {time.toFixed(1)} /{' '}
+        {total.toFixed(1)} albumDuration: {duration().toFixed(1)}
       </Text>
-      <TouchableOpacity
-        onPress={() => {
-          seek(duration() - 1);
-        }}
-      >
-        <Text>Skip to end</Text>
-      </TouchableOpacity>
-      <TouchableOpacity
-        onPress={() => {
-          increaseVolume();
-        }}
-      >
+      <TouchableOpacity onPress={() => increaseVolume()}>
         <Text>increase volume</Text>
       </TouchableOpacity>
-      <TouchableOpacity
-        onPress={() => {
-          decreaseVolume();
-        }}
-      >
+      <TouchableOpacity onPress={() => decreaseVolume()}>
         <Text>decrease volume</Text>
       </TouchableOpacity>
-      <TouchableOpacity
-        onPress={() => {
-          toggleMute();
-        }}
-      >
+      <TouchableOpacity onPress={() => toggleMute()}>
         <Text>toggle mute</Text>
-      </TouchableOpacity>
-      <TouchableOpacity
-        onPress={() => {
-          seek(duration() - 1);
-        }}
-      >
-        <Text>Skip to end</Text>
       </TouchableOpacity>
       <FlatList
         showsVerticalScrollIndicator={false}
-        data={data?.tracks || []}
+        data={data ? toUiTracks(data.tracks, data.album) : []}
         keyExtractor={(item) => item.id}
-        renderItem={({ item }) => {
-          // console.log('state', item.id === currentTrackPlaying.id);
-          return (
-            <MusicCard
-              isPlaying={currentTrackPlaying && currentTrack?.id === item?.id}
-              onPress={() => {
-                playTrack(item);
-              }}
-              onActionPress={() => {}}
-              {...item}
-            />
-          );
-        }}
+        renderItem={({ item }) => (
+          <MusicCard
+            isPlaying={currentTrackPlaying && currentTrack?.id === item.id}
+            onPress={() => playTrack(item)}
+            onActionPress={() => {}}
+            {...item}
+          />
+        )}
       />
     </View>
   );
 }
+
 export default function App() {
   return (
     <QueryClientProvider client={client}>
@@ -165,33 +186,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginTop: 100,
   },
-  safeArea: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 5,
-  },
-  addAllToQueue: {
-    flexDirection: 'row',
-    gap: 5,
-    alignItems: 'center',
-    backgroundColor: '#1DB954',
-    padding: 10,
-    borderRadius: 50,
-    marginLeft: 'auto',
-  },
-  heroSection: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    flex: 1,
-  },
-  title: {
+  error: {
+    color: 'red',
+    padding: 16,
     textAlign: 'center',
-  },
-  code: {
-    textTransform: 'uppercase',
-  },
-  stepContainer: {
-    alignSelf: 'stretch',
   },
 });

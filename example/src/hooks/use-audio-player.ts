@@ -6,13 +6,14 @@ import {
   usePlayerStore,
 } from '../store/audioStore';
 import {
-  load,
-  loadQueue,
+  loadAlbum,
   next,
   pause,
   play,
   prev,
+  seekToTrack,
 } from 'react-native-my-native-audio';
+import type { AlbumMetadata, GaplessTrack } from 'react-native-my-native-audio';
 import { useQueueNext, useQueuePrev, useSetQueue } from '../store/queue-store';
 
 export function useAudioPlayer() {
@@ -22,6 +23,16 @@ export function useAudioPlayer() {
   const setQueue = useSetQueue();
   const nextState = useQueueNext();
   const prevState = useQueuePrev();
+
+  const loadGaplessAlbum = useCallback(
+    (album: AlbumMetadata, tracks: GaplessTrack[], uiTracks: ITrack[]) => {
+      loadAlbum(album, tracks);
+      setQueue(uiTracks);
+      set({ currentTrack: uiTracks[0] ?? null, isPlaying: true });
+      play();
+    },
+    [set, setQueue]
+  );
 
   const playTrack = (track: ITrack) => {
     if (track.id === currentTrack?.id) {
@@ -33,14 +44,14 @@ export function useAudioPlayer() {
       }
       return;
     }
-    load(track.url);
+    seekToTrack(track.index - 1);
     play();
     set({ currentTrack: track, isPlaying: true });
   };
 
   const closeIsPlaying = useCallback(() => {
     set({ isPlaying: false });
-  }, []);
+  }, [set]);
 
   const pauseTrack = () => {
     pause();
@@ -50,7 +61,7 @@ export function useAudioPlayer() {
   const resumeTrack = useCallback(() => {
     play();
     set({ isPlaying: true });
-  }, []);
+  }, [set]);
 
   const togglePlayPause = () => {
     if (isPlaying) {
@@ -63,35 +74,38 @@ export function useAudioPlayer() {
 
   const handleNext = () => {
     const track = nextState();
-    set({ currentTrack: track });
-    console.log('track', track?.title);
-    next();
-    play();
+    if (track) {
+      set({ currentTrack: track });
+      seekToTrack(track.index - 1);
+      play();
+    } else {
+      next();
+    }
   };
+
   const handleAutoNext = () => {
     const track = nextState();
-    set({ currentTrack: track });
-    console.log('track', track?.title);
+    if (track) {
+      set({ currentTrack: track });
+    }
   };
 
   const handlePrev = () => {
     const track = prevState();
-    set({ currentTrack: track });
-    prev();
+    if (track) {
+      set({ currentTrack: track });
+      seekToTrack(track.index - 1);
+    } else {
+      prev();
+    }
   };
 
   const toggleMute = () => {
-    const isMuted = false;
-    // const isMuted = audioManager.toggleMute();
-    set({ isMuted });
-  };
-
-  const loadTracksInQueue = (queue: ITrack[]) => {
-    loadQueue(queue.map((item) => item.url));
-    setQueue(queue);
+    set({ isMuted: false });
   };
 
   return {
+    loadGaplessAlbum,
     handleAutoNext,
     playTrack,
     pauseTrack,
@@ -101,6 +115,5 @@ export function useAudioPlayer() {
     handlePrev,
     closeIsPlaying,
     toggleMute,
-    loadQueue: loadTracksInQueue,
   };
 }

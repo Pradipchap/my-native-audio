@@ -1,198 +1,308 @@
 package com.margelo.nitro.mynativeaudio
+
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.margelo.nitro.NitroModules
 import java.util.UUID
 
-class MyNativeAudio(context: Context) {
+class MyNativeAudio : HybridMyNativeAudioSpec() {
 
-    companion object {
-        lateinit var shared: MyNativeAudio
-    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var player: ExoPlayer? = null
 
-    private val player: ExoPlayer = ExoPlayer.Builder(context).build()
+    private var isGaplessMode = false
+    private var album: AlbumMetadata? = null
+    private var gaplessTracks: List<GaplessTrack> = emptyList()
+    private var activeTrackIndex = 0
 
-    private val tracks = mutableListOf<String>()
-    private var currentIndex: Double = 0.0
+    private var legacyUrls: List<String> = emptyList()
+    private var legacyIndex = 0
 
-    private var previousVolume: Float = 1f
+    private var previousVolume = 1f
     private var isMuted = false
+    private var pendingPlay = false
 
     private val trackEndListeners = mutableMapOf<UUID, () -> Unit>()
+    private val activeTrackChangedListeners = mutableMapOf<UUID, () -> Unit>()
+    private val queueEndedListeners = mutableMapOf<UUID, () -> Unit>()
 
-    init {
+    private val progressRunnable = object : Runnable {
+        override fun run() {
+            mainHandler.postDelayed(this, 500)
+        }
+    }
 
-        shared = this
-
-        player.addListener(object : androidx.media3.common.Player.Listener {
-
-            override fun onPlaybackStateChanged(state: Int) {
-
-                if (state == ExoPlayer.STATE_ENDED) {
-
-                    trackEndListeners.values.forEach {
-                        it.invoke()
+    private fun getPlayer(): ExoPlayer {
+        if (player == null) {
+            val context = requireContext()
+            player = ExoPlayer.Builder(context).build().also { exo ->
+                exo.addListener(object : Player.Listener {
+                    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        if (!isGaplessMode) return
+                        val newIndex = exo.currentMediaItemIndex
+                        if (newIndex != activeTrackIndex && newIndex >= 0) {
+                            val oldIndex = activeTrackIndex
+                            activeTrackIndex = newIndex
+                            if (newIndex > oldIndex) {
+                                trackEndListeners.values.forEach { it.invoke() }
+                            }
+                            activeTrackChangedListeners.values.forEach { it.invoke() }
+                        }
                     }
-                }
+
+                    override fun onPlaybackStateChanged(state: Int) {
+                        if (state == Player.STATE_READY && pendingPlay) {
+                            exo.playWhenReady = true
+                        }
+                        if (state == Player.STATE_ENDED) {
+                            mainHandler.post {
+                                if (isGaplessMode && activeTrackIndex >= gaplessTracks.size - 1) {
+                                    queueEndedListeners.values.forEach { it.invoke() }
+                                }
+                                if (!isGaplessMode) {
+                                    trackEndListeners.values.forEach { it.invoke() }
+                                }
+                            }
+                        }
+                    }
+                })
             }
-        })
+            mainHandler.post(progressRunnable)
+        }
+        return player!!
     }
 
-    // Track end listener
+    private fun requireContext(): Context {
+        return NitroModules.applicationContext?.applicationContext
+            ?: throw IllegalStateException("React application context is not available")
+    }
 
-    fun onTrackEnd(callback: () -> Unit): () -> Unit {
+    // MARK: - Gapless queue (per-track HLS)
 
-        val id = UUID.randomUUID()
-        trackEndListeners[id] = callback
+    override fun loadAlbum(album: AlbumMetadata, tracks: Array<GaplessTrack>) {
+        isGaplessMode = true
+        this.album = album
+        gaplessTracks = tracks.sortedBy { it.index }
+        activeTrackIndex = 0
 
-        return {
-            trackEndListeners.remove(id)
+        val items = gaplessTracks.mapNotNull { track ->
+            if (track.hlsUrl.isNotEmpty()) MediaItem.fromUri(track.hlsUrl) else null
+        }
+
+        val exo = getPlayer()
+        exo.setMediaItems(items)
+        exo.prepare()
+    }
+
+    override fun loadHls(hlsUrl: String) {
+        isGaplessMode = false
+        val exo = getPlayer()
+        exo.setMediaItem(MediaItem.fromUri(hlsUrl))
+        exo.prepare()
+    }
+
+    override fun setTrackMap(tracks: Array<GaplessTrack>) {
+        gaplessTracks = tracks.sortedBy { it.index }
+        activeTrackIndex = minOf(activeTrackIndex, maxOf(0, gaplessTracks.size - 1))
+    }
+
+    override fun getActiveTrackIndex(): Double = activeTrackIndex.toDouble()
+
+    override fun getTrackProgress(): TrackProgress {
+        val position = currentTime()
+        if (!isGaplessMode || activeTrackIndex >= gaplessTracks.size) {
+            return TrackProgress(position, duration(), position)
+        }
+        val track = gaplessTracks[activeTrackIndex]
+        val trackDuration = if (track.duration > 0) track.duration else duration()
+        return TrackProgress(position, trackDuration, position)
+    }
+
+    override fun seekToTrack(index: Double) {
+        val idx = index.toInt()
+        if (idx < 0 || idx >= gaplessTracks.size) return
+        getPlayer().seekTo(idx, 0)
+        activeTrackIndex = idx
+    }
+
+    override fun skipToNextTrack() {
+        if (!isGaplessMode || activeTrackIndex + 1 >= gaplessTracks.size) return
+        seekToTrack((activeTrackIndex + 1).toDouble())
+        play()
+    }
+
+    override fun skipToPreviousTrack() {
+        if (!isGaplessMode || gaplessTracks.isEmpty()) {
+            previous()
+            return
+        }
+        if (currentTime() > 3) {
+            seek(0.0)
+        } else if (activeTrackIndex > 0) {
+            seekToTrack((activeTrackIndex - 1).toDouble())
+            play()
+        } else {
+            seek(0.0)
         }
     }
 
-    // Queue
+    // MARK: - Legacy
 
-    fun load(urlString: String) {
+    override fun load(urlString: String) {
+        isGaplessMode = false
+        gaplessTracks = emptyList()
+        album = null
+        legacyUrls = listOf(urlString)
+        legacyIndex = 0
 
-        tracks.clear()
-        tracks.add(urlString)
-
-        currentIndex = 0.0
-
-        val item = MediaItem.fromUri(urlString)
-
-        player.setMediaItem(item)
-        player.prepare()
+        val exo = getPlayer()
+        exo.setMediaItem(MediaItem.fromUri(urlString))
+        exo.prepare()
     }
 
-    fun loadQueue(urls: List<String>) {
+    override fun loadQueue(urls: Array<String>) {
+        isGaplessMode = false
+        gaplessTracks = emptyList()
+        album = null
+        legacyUrls = urls.toList()
+        legacyIndex = 0
 
-        tracks.clear()
-        tracks.addAll(urls)
-
-        currentIndex = 0.0
-
+        val exo = getPlayer()
         val items = urls.map { MediaItem.fromUri(it) }
-
-        player.setMediaItems(items)
-        player.prepare()
+        exo.setMediaItems(items)
+        exo.prepare()
     }
 
-    // Controls
+    // MARK: - Transport
 
-    fun play() {
-        player.play()
-    }
-
-    fun pause() {
-        player.pause()
-    }
-
-    fun stop() {
-        player.pause()
-        player.seekTo(0)
-    }
-
-    fun next() {
-        player.seekToNext()
-        currentIndex++
-    }
-
-    fun previous() {
-
-        if (currentIndex > 0) {
-            currentIndex--
-            player.seekTo(currentIndex.toInt(), 0)
+    override fun play() {
+        pendingPlay = true
+        val exo = getPlayer()
+        exo.playWhenReady = true
+        if (exo.playbackState == Player.STATE_IDLE) {
+            exo.prepare()
         }
     }
 
-    fun seek(seconds: Double) {
-
-        player.seekTo((seconds * 1000).toLong())
+    override fun pause() {
+        pendingPlay = false
+        getPlayer().playWhenReady = false
+        getPlayer().pause()
     }
 
-    // Playback info
-
-    fun isPlaying(): Boolean {
-        return player.isPlaying
+    override fun stop() {
+        val exo = getPlayer()
+        exo.pause()
+        exo.seekTo(0)
     }
 
-    fun duration(): Double {
-
-        val d = player.duration
-
-        return if (d <= 0) 0.0 else d / 1000.0
+    override fun next() {
+        if (isGaplessMode) {
+            skipToNextTrack()
+        } else {
+            getPlayer().seekToNextMediaItem()
+            legacyIndex = minOf(legacyIndex + 1, legacyUrls.size - 1)
+        }
     }
 
-    fun currentTime(): Double {
-
-        return player.currentPosition / 1000.0
+    override fun previous() {
+        if (isGaplessMode) {
+            skipToPreviousTrack()
+        } else if (legacyIndex > 0) {
+            legacyIndex--
+            getPlayer().seekToPreviousMediaItem()
+        }
     }
 
-    fun currentIndexValue(): Double {
-
-        return currentIndex
+    override fun seek(seconds: Double) {
+        val player = getPlayer()
+        val positionMs = (seconds.coerceAtLeast(0.0) * 1000).toLong()
+        val maxPosition = player.duration.coerceAtLeast(0L)
+        player.seekTo(minOf(positionMs, maxPosition))
     }
 
-    // Volume
+    override fun isPlaying(): Boolean = getPlayer().isPlaying
 
-    fun setVolume(value: Double) {
+    override fun duration(): Double {
+        val d = getPlayer().duration
+        if (d > 0) return d / 1000.0
+        if (isGaplessMode && activeTrackIndex < gaplessTracks.size) {
+            return gaplessTracks[activeTrackIndex].duration
+        }
+        return 0.0
+    }
 
+    override fun currentTime(): Double = getPlayer().currentPosition / 1000.0
+
+    override fun currentIndexValue(): Double {
+        return if (isGaplessMode) activeTrackIndex.toDouble() else legacyIndex.toDouble()
+    }
+
+    // MARK: - Volume
+
+    override fun setVolume(value: Double) {
         val clamped = value.coerceIn(0.0, 1.0)
-
-        player.volume = clamped.toFloat()
-
+        getPlayer().volume = clamped.toFloat()
         if (clamped > 0) {
-
             previousVolume = clamped.toFloat()
             isMuted = false
         }
     }
 
-    fun volume(): Double {
-        return player.volume.toDouble()
-    }
+    override fun volume(): Double = getPlayer().volume.toDouble()
 
-    fun increaseVolume(step: Double) {
-
+    override fun increaseVolume(step: Double) {
         val actualStep = if (step == 0.0) 0.1 else step
-
-        setVolume(player.volume + actualStep)
+        setVolume(getPlayer().volume + actualStep)
     }
 
-    fun decreaseVolume(step: Double) {
-
+    override fun decreaseVolume(step: Double) {
         val actualStep = if (step == 0.0) 0.1 else step
-
-        setVolume(player.volume - actualStep)
+        setVolume(getPlayer().volume - actualStep)
     }
 
-    fun mute() {
-
+    override fun mute() {
         if (!isMuted) {
-
-            previousVolume = player.volume
-            player.volume = 0f
+            previousVolume = getPlayer().volume
+            getPlayer().volume = 0f
             isMuted = true
         }
     }
 
-    fun unmute() {
-
+    override fun unmute() {
         if (isMuted) {
-
-            player.volume = if (previousVolume == 0f) 1f else previousVolume
+            getPlayer().volume = if (previousVolume == 0f) 1f else previousVolume
             isMuted = false
         }
     }
 
-    fun toggleMute() {
-
+    override fun toggleMute() {
         if (isMuted) unmute() else mute()
     }
 
-    fun isMutedValue(): Boolean {
+    override fun isMutedValue(): Boolean = isMuted
 
-        return isMuted
+    // MARK: - Events
+
+    override fun onTrackEnd(callback: () -> Unit): () -> Unit {
+        val id = UUID.randomUUID()
+        trackEndListeners[id] = callback
+        return { trackEndListeners.remove(id) }
+    }
+
+    override fun onActiveTrackChanged(callback: () -> Unit): () -> Unit {
+        val id = UUID.randomUUID()
+        activeTrackChangedListeners[id] = callback
+        return { activeTrackChangedListeners.remove(id) }
+    }
+
+    override fun onPlaybackQueueEnded(callback: () -> Unit): () -> Unit {
+        val id = UUID.randomUUID()
+        queueEndedListeners[id] = callback
+        return { queueEndedListeners.remove(id) }
     }
 }

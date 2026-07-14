@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Dimensions,
   Easing,
   type ImageSourcePropType,
+  type LayoutChangeEvent,
+  PanResponder,
   Platform,
   StyleSheet,
   TouchableOpacity,
@@ -153,53 +155,88 @@ function formatTime(sec: number) {
 function Seeker() {
   const { duration, currentTime, onSeek } = useSeekMusic();
   const [sliding, setSliding] = useState(false);
-  const [slideValue, setSlideValue] = useState(currentTime);
+  const [slideValue, setSlideValue] = useState(0);
+  const barWidthRef = useRef(0);
+  const durationRef = useRef(duration);
+  const onSeekRef = useRef(onSeek);
+  const grantXRef = useRef(0);
 
-  const progressPercentage = (currentTime / duration) * 100 || 0;
+  durationRef.current = duration;
+  onSeekRef.current = onSeek;
+
+  const displayTime = sliding ? slideValue : currentTime;
+  const safeDuration = duration > 0 ? duration : 1;
+  const progressPercentage = Math.max(
+    0,
+    Math.min(100, (displayTime / safeDuration) * 100)
+  );
+
+  const seekFromX = (x: number) => {
+    const trackDuration = durationRef.current;
+    const barWidth = barWidthRef.current;
+    if (barWidth <= 0 || trackDuration <= 0) return null;
+
+    const ratio = Math.max(0, Math.min(1, x / barWidth));
+    const nextTime = ratio * trackDuration;
+    setSlideValue(nextTime);
+    return nextTime;
+  };
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => durationRef.current > 0,
+        onMoveShouldSetPanResponder: () => durationRef.current > 0,
+        onPanResponderGrant: (event) => {
+          setSliding(true);
+          grantXRef.current = event.nativeEvent.locationX;
+          seekFromX(event.nativeEvent.locationX);
+        },
+        onPanResponderMove: (_event, gestureState) => {
+          seekFromX(grantXRef.current + gestureState.dx);
+        },
+        onPanResponderRelease: (_event, gestureState) => {
+          const nextTime = seekFromX(grantXRef.current + gestureState.dx);
+          setSliding(false);
+          if (nextTime != null) {
+            onSeekRef.current(nextTime);
+          }
+        },
+        onPanResponderTerminate: () => {
+          setSliding(false);
+        },
+      }),
+    []
+  );
+
+  const onBarLayout = (event: LayoutChangeEvent) => {
+    barWidthRef.current = event.nativeEvent.layout.width;
+  };
 
   return (
     <View style={styles.seekerContainer}>
       <View style={styles.timeLabels}>
-        <ThemedText style={styles.time}>{formatTime(currentTime)}</ThemedText>
+        <ThemedText style={styles.time}>{formatTime(displayTime)}</ThemedText>
         <ThemedText style={styles.time}>{formatTime(duration)}</ThemedText>
       </View>
 
-      <View style={styles.progressBarContainer}>
-        <View style={styles.progressBackground}>
+      <View
+        style={styles.progressBarContainer}
+        onLayout={onBarLayout}
+        {...panResponder.panHandlers}
+      >
+        <View style={styles.progressBackground} pointerEvents="none">
           <Animated.View
             style={[styles.progressFill, { width: `${progressPercentage}%` }]}
           />
         </View>
-
-        {/* <Slider
-          style={styles.slider}
-          value={sliding ? slideValue : currentTime}
-          minimumValue={0}
-          maximumValue={duration}
-          onValueChange={(value) => {
-            setSliding(true);
-            setSlideValue(value);
-          }}
-          onSlidingComplete={(value) => {
-            setSliding(false);
-            onSeek(value);
-          }}
-          minimumTrackTintColor="transparent"
-          maximumTrackTintColor="transparent"
-          thumbTintColor="#1DB954"
-        /> */}
-      </View>
-
-      <View style={styles.progressDots}>
-        {[0, 25, 50, 75, 100].map((percent) => (
-          <View
-            key={percent}
-            style={[
-              styles.progressDot,
-              progressPercentage >= percent && styles.progressDotActive,
-            ]}
-          />
-        ))}
+        <View
+          pointerEvents="none"
+          style={[
+            styles.sliderThumb,
+            { left: `${progressPercentage}%`, marginLeft: -12 },
+          ]}
+        />
       </View>
     </View>
   );
@@ -361,7 +398,7 @@ const styles = StyleSheet.create({
 
   progressBarContainer: {
     position: 'relative',
-    height: 24,
+    height: 32,
     justifyContent: 'center',
   },
 
@@ -384,9 +421,12 @@ const styles = StyleSheet.create({
   },
 
   sliderThumb: {
+    position: 'absolute',
+    top: 4,
     width: 24,
     height: 24,
     borderRadius: 12,
+    backgroundColor: '#1DB954',
     borderWidth: 3,
     borderColor: 'white',
     shadowColor: '#000',

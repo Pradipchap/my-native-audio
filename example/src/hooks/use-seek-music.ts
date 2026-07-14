@@ -1,6 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useGetCurrentTrack } from '../store/audioStore';
-import { currentTime, duration, seek } from 'react-native-my-native-audio';
+import {
+  getTrackProgress,
+  isPlaying,
+  seek,
+} from 'react-native-my-native-audio';
 
 export const useSeekMusic = () => {
   const [totalDuration, setDuration] = useState(0);
@@ -9,19 +13,27 @@ export const useSeekMusic = () => {
 
   useEffect(() => {
     const timer = setInterval(() => {
-      setCurrentTime(currentTime());
-      setDuration(duration());
-    }, 500);
+      const progress = getTrackProgress();
+      setCurrentTime(progress.position);
+      setDuration(progress.duration);
+    }, 250);
 
     return () => {
       clearInterval(timer);
     };
   }, [currentTrack]);
 
-  const onSeek = (seekTime: number) => {
-    seek(seekTime);
-    // setPlayer({ isPlaying: true });
-  };
+  const onSeek = useCallback((seekTime: number) => {
+    const clamped = Math.max(0, Math.min(seekTime, totalDuration || seekTime));
+    seek(clamped);
+    setCurrentTime(clamped);
+  }, [totalDuration]);
 
-  return { duration: totalDuration, currentTime: time, currentTrack, onSeek };
+  return {
+    duration: totalDuration,
+    currentTime: time,
+    currentTrack,
+    isPlaying: isPlaying(),
+    onSeek,
+  };
 };

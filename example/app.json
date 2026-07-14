@@ -13,9 +13,18 @@
     },
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "mynativeaudio.example"
+      "bundleIdentifier": "mynativeaudio.example",
+      "appleTeamId": "82C8QG6FD4",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        },
+        "NSLocalNetworkUsageDescription": "Connect to your local music server on the same Wi-Fi network.",
+        "UIBackgroundModes": ["audio"]
+      }
     },
     "android": {
+      "usesCleartextTraffic": true,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
