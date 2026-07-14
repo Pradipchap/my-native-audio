@@ -7,27 +7,46 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     static let shared = MyNativeAudio()
 
     private var player = AVPlayer()
-    private var legacyQueuePlayer: AVQueuePlayer?
+    private var queuePlayer: AVQueuePlayer?
     private var isGaplessMode = false
 
     private var album: AlbumMetadata?
     private var gaplessTracks: [GaplessTrack] = []
     private var activeTrackIndex: Int = 0
 
-    private var legacyUrls: [URL] = []
+    private var queueUrls: [URL] = []
     private var legacyIndex: Int = 0
 
     private var timeObserver: Any?
+    private weak var timeObserverPlayer: AVPlayer?
     private var itemStatusObservation: NSKeyValueObservation?
+    private var queueCurrentItemObservation: NSKeyValueObservation?
+    private var allQueueItems: [AVPlayerItem] = []
+    private var prebufferTimeObserver: Any?
+    private weak var prebufferObserverPlayer: AVPlayer?
+    private var prerolledItem: AVPlayerItem?
+    private let prebufferLeadTimeSeconds: Double = 15
+    private let forwardBufferDurationSeconds: Double = 30
     private var pendingAutoPlay = false
+    private var playWhenReadyFlag = false
     private var previousVolume: Float = 1.0
     private var isMuted: Bool = false
+    private var repeatModeValue = "off"
+    private var lastState = "idle"
+    private var playbackRate: Float = 1.0
 
     private var trackEndListeners: [UUID: () -> Void] = [:]
     private var activeTrackChangedListeners: [UUID: () -> Void] = [:]
     private var queueEndedListeners: [UUID: () -> Void] = [:]
+    private var playbackStateListeners: [UUID: () -> Void] = [:]
+    private var playbackErrorListeners: [UUID: () -> Void] = [:]
+    private var remoteCommandListeners: [UUID: () -> Void] = [:]
+    private var lastErrorMessage: String = ""
+    private var lastRemoteCommand: String = ""
+    private var lastRemoteValue: Double = 0
 
     private let commandCenter = MPRemoteCommandCenter.shared()
+    private var nowPlayingInfo: [String: Any] = [:]
 
     public override init() {
         super.init()
@@ -42,27 +61,29 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         removeObservers()
     }
 
-    // MARK: - Gapless (per-track HLS)
+    // MARK: - Gapless
 
     public func loadAlbum(album: AlbumMetadata, tracks: [GaplessTrack]) {
         isGaplessMode = true
-        legacyQueuePlayer?.pause()
-        legacyQueuePlayer = nil
+        teardownQueuePlayer()
 
         self.album = album
         gaplessTracks = tracks.sorted { $0.index < $1.index }
-        activeTrackIndex = 0
-        loadTrack(at: 0, autoPlay: false)
+        queueUrls = gaplessTracks.compactMap { URL(string: $0.hlsUrl) }
+        setupQueuePlayer(startingAt: 0, autoPlay: false)
+        emitState("ready")
     }
 
     public func loadHls(hlsUrl: String) {
         isGaplessMode = false
         gaplessTracks = []
         album = nil
-        legacyQueuePlayer?.pause()
-        legacyQueuePlayer = nil
+        teardownQueuePlayer()
 
         guard let url = URL(string: hlsUrl) else { return }
+        queueUrls = [url]
+        activeTrackIndex = 0
+        legacyIndex = 0
         replaceItem(url: url, autoPlay: false)
     }
 
@@ -88,16 +109,23 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     public func seekToTrack(index: Double) {
         let idx = Int(index)
-        guard idx >= 0, idx < gaplessTracks.count else { return }
+        let size = isGaplessMode ? gaplessTracks.count : queueUrls.count
+        guard idx >= 0, idx < size else { return }
         let wasPlaying = isPlaying() || pendingAutoPlay
         activeTrackIndex = idx
-        loadTrack(at: idx, autoPlay: wasPlaying)
+        legacyIndex = idx
+        if isGaplessMode {
+            setupQueuePlayer(startingAt: idx, autoPlay: wasPlaying)
+        } else if idx < queueUrls.count {
+            setupQueuePlayer(startingAt: idx, autoPlay: wasPlaying)
+        }
+        activeTrackChangedListeners.values.forEach { $0() }
         updateNowPlayingForActiveTrack()
     }
 
     public func skipToNextTrack() {
         guard isGaplessMode, activeTrackIndex + 1 < gaplessTracks.count else { return }
-        seekToTrack(index: Double(activeTrackIndex + 1))
+        advanceQueueToNextTrack()
     }
 
     public func skipToPreviousTrack() {
@@ -114,82 +142,181 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         }
     }
 
-    // MARK: - Legacy
+    // MARK: - Legacy / queue URLs
 
     public func load(urlString: String) {
         isGaplessMode = false
         gaplessTracks = []
         album = nil
-        legacyQueuePlayer?.pause()
-        legacyQueuePlayer = nil
+        teardownQueuePlayer()
 
         guard let url = URL(string: urlString) else { return }
-        legacyUrls = [url]
+        queueUrls = [url]
         legacyIndex = 0
+        activeTrackIndex = 0
         replaceItem(url: url, autoPlay: false)
     }
 
     public func loadQueue(urls: [String]) {
+        setQueueUrls(urls: urls, startIndex: 0)
+    }
+
+    public func setQueueUrls(urls: [String], startIndex: Double) {
         isGaplessMode = false
         gaplessTracks = []
         album = nil
-        legacyUrls = urls.compactMap { URL(string: $0) }
-        legacyIndex = 0
-
-        let queue = AVQueuePlayer()
-        for url in legacyUrls {
-            queue.insert(AVPlayerItem(url: url), after: nil)
+        teardownQueuePlayer()
+        queueUrls = urls.compactMap { Self.resolveURL($0) }
+        let start = max(0, min(Int(startIndex), max(0, queueUrls.count - 1)))
+        activeTrackIndex = start
+        legacyIndex = start
+        guard !queueUrls.isEmpty else {
+            teardownQueuePlayer()
+            player.replaceCurrentItem(with: nil)
+            emitState("idle")
+            return
         }
-        legacyQueuePlayer?.pause()
-        legacyQueuePlayer = queue
+        setupQueuePlayer(startingAt: start, autoPlay: false)
+        activeTrackChangedListeners.values.forEach { $0() }
+    }
+
+    public func addUrls(urls: [String], insertBeforeIndex: Double) {
+        let resolved = urls.compactMap { Self.resolveURL($0) }
+        guard !resolved.isEmpty else { return }
+        let insertAt = max(0, min(Int(insertBeforeIndex), queueUrls.count))
+        queueUrls.insert(contentsOf: resolved, at: insertAt)
+        isGaplessMode = false
+
+        if queuePlayer != nil || queueUrls.count > 1 {
+            let wasPlaying = isPlaying() || pendingAutoPlay
+            setupQueuePlayer(startingAt: activeTrackIndex, autoPlay: wasPlaying)
+        } else if player.currentItem == nil, !queueUrls.isEmpty {
+            setupQueuePlayer(startingAt: 0, autoPlay: false)
+        }
+    }
+
+    public func removeIndexes(indexes: [Double]) {
+        let sorted = indexes.map { Int($0) }.sorted(by: >)
+        for index in sorted {
+            guard queueUrls.indices.contains(index) else { continue }
+            queueUrls.remove(at: index)
+        }
+        activeTrackIndex = min(activeTrackIndex, max(0, queueUrls.count - 1))
+        legacyIndex = activeTrackIndex
+        if queueUrls.isEmpty {
+            teardownQueuePlayer()
+            player.replaceCurrentItem(with: nil)
+            emitState("idle")
+        } else if queuePlayer != nil || queueUrls.count > 1 {
+            setupQueuePlayer(startingAt: activeTrackIndex, autoPlay: isPlaying())
+        } else if activeTrackIndex < queueUrls.count {
+            replaceItem(url: queueUrls[activeTrackIndex], autoPlay: isPlaying())
+        }
+    }
+
+    public func moveTrack(fromIndex: Double, toIndex: Double) {
+        let from = Int(fromIndex)
+        let to = Int(toIndex)
+        guard queueUrls.indices.contains(from), queueUrls.indices.contains(to) else { return }
+        let url = queueUrls.remove(at: from)
+        queueUrls.insert(url, at: to)
+        if activeTrackIndex == from {
+            activeTrackIndex = to
+        } else if from < activeTrackIndex, to >= activeTrackIndex {
+            activeTrackIndex -= 1
+        } else if from > activeTrackIndex, to <= activeTrackIndex {
+            activeTrackIndex += 1
+        }
+        legacyIndex = activeTrackIndex
+
+        if queuePlayer != nil || queueUrls.count > 1 {
+            setupQueuePlayer(startingAt: activeTrackIndex, autoPlay: isPlaying())
+        }
+    }
+
+    public func resetQueue() {
+        isGaplessMode = false
+        gaplessTracks = []
+        album = nil
+        queueUrls = []
+        activeTrackIndex = 0
+        legacyIndex = 0
+        pendingAutoPlay = false
+        playWhenReadyFlag = false
+        teardownQueuePlayer()
         player.pause()
+        player.replaceCurrentItem(with: nil)
+        emitState("idle")
+    }
+
+    public func skipTo(index: Double) {
+        seekToTrack(index: index)
+        play()
+    }
+
+    public func removeUpcomingTracks() {
+        if activeTrackIndex + 1 < queueUrls.count {
+            queueUrls = Array(queueUrls.prefix(activeTrackIndex + 1))
+            allQueueItems = Array(allQueueItems.prefix(activeTrackIndex + 1))
+            if queuePlayer != nil {
+                setupQueuePlayer(startingAt: activeTrackIndex, autoPlay: isPlaying())
+            }
+        }
     }
 
     // MARK: - Transport
 
     public func play() {
         pendingAutoPlay = true
+        playWhenReadyFlag = true
         startPlaybackIfReady()
+        if activePlayer.currentItem?.status == .readyToPlay {
+            activePlayer.rate = playbackRate
+            activePlayer.play()
+        }
         updateNowPlayingPlaybackState()
+        emitState(mapState())
     }
 
     public func pause() {
         pendingAutoPlay = false
+        playWhenReadyFlag = false
         activePlayer.pause()
         updateNowPlayingPlaybackState()
+        emitState("paused")
     }
 
     public func stop() {
         pendingAutoPlay = false
+        playWhenReadyFlag = false
         activePlayer.pause()
         seek(seconds: 0)
         updateNowPlayingPlaybackState()
+        emitState("stopped")
     }
 
     public func next() {
         if isGaplessMode {
             skipToNextTrack()
-        } else if let queue = legacyQueuePlayer {
-            queue.advanceToNextItem()
-            legacyIndex = min(legacyIndex + 1, legacyUrls.count - 1)
-        } else if legacyIndex + 1 < legacyUrls.count {
-            legacyIndex += 1
-            replaceItem(url: legacyUrls[legacyIndex], autoPlay: true)
+            return
+        }
+        if activeTrackIndex + 1 < queueUrls.count {
+            advanceQueueToNextTrack()
         }
     }
 
     public func previous() {
         if isGaplessMode {
             skipToPreviousTrack()
-        } else if legacyIndex > 0 {
-            legacyIndex -= 1
-            if let queue = legacyQueuePlayer {
-                // AVQueuePlayer cannot seek to arbitrary previous item easily; reload
-                loadQueue(urls: legacyUrls.map { $0.absoluteString })
-                legacyIndex -= 1
-            } else {
-                replaceItem(url: legacyUrls[legacyIndex], autoPlay: true)
-            }
+            return
+        }
+        if currentTime() > 3 {
+            seek(seconds: 0)
+        } else if activeTrackIndex > 0 {
+            seekToTrack(index: Double(activeTrackIndex - 1))
+            play()
+        } else {
+            seek(seconds: 0)
         }
     }
 
@@ -233,7 +360,61 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     }
 
     public func currentIndexValue() -> Double {
-        return isGaplessMode ? Double(activeTrackIndex) : Double(legacyIndex)
+        return Double(activeTrackIndex)
+    }
+
+    public func buffered() -> Double {
+        guard let item = activePlayer.currentItem else { return 0 }
+        let ranges = item.loadedTimeRanges
+        guard let range = ranges.first?.timeRangeValue else { return currentTime() }
+        let end = CMTimeGetSeconds(range.start) + CMTimeGetSeconds(range.duration)
+        return end.isNaN ? 0 : end
+    }
+
+    public func getPlaybackStateValue() -> String {
+        return mapState()
+    }
+
+    public func getPlayWhenReady() -> Bool {
+        return playWhenReadyFlag
+    }
+
+    public func setPlayWhenReady(value: Bool) {
+        playWhenReadyFlag = value
+        pendingAutoPlay = value
+        if value {
+            play()
+        } else {
+            pause()
+        }
+    }
+
+    public func getRate() -> Double {
+        return Double(playbackRate)
+    }
+
+    public func setRate(rate: Double) {
+        playbackRate = Float(max(0.25, min(3.0, rate)))
+        if isPlaying() {
+            activePlayer.rate = playbackRate
+        }
+    }
+
+    public func getRepeatModeValue() -> String {
+        return repeatModeValue
+    }
+
+    public func setRepeatModeValue(mode: String) {
+        repeatModeValue = mode
+    }
+
+    public func retry() {
+        if queuePlayer != nil || (isGaplessMode && !gaplessTracks.isEmpty) || queueUrls.count > 1 {
+            setupQueuePlayer(startingAt: activeTrackIndex, autoPlay: playWhenReadyFlag)
+            return
+        }
+        guard activeTrackIndex < queueUrls.count else { return }
+        replaceItem(url: queueUrls[activeTrackIndex], autoPlay: playWhenReadyFlag)
     }
 
     // MARK: - Volume
@@ -284,6 +465,32 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         return isMuted
     }
 
+    public func updateNowPlayingMetadata(
+        title: String,
+        artist: String,
+        artworkUrl: String,
+        duration: Double
+    ) {
+        nowPlayingInfo[MPMediaItemPropertyTitle] = title
+        nowPlayingInfo[MPMediaItemPropertyArtist] = artist
+        if duration > 0 {
+            nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        if !artworkUrl.isEmpty, let url = URL(string: artworkUrl) {
+            URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+                guard let data = data, let image = UIImage(data: data) else { return }
+                DispatchQueue.main.async {
+                    self?.nowPlayingInfo[MPMediaItemPropertyArtwork] =
+                        MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo = self?.nowPlayingInfo
+                }
+            }.resume()
+        }
+        updateNowPlayingElapsedTime()
+        updateNowPlayingPlaybackState()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+    }
+
     // MARK: - Events
 
     public func onTrackEnd(callback: @escaping () -> Void) -> () -> Void {
@@ -304,75 +511,264 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         return { [weak self] in self?.queueEndedListeners.removeValue(forKey: id) }
     }
 
-    // MARK: - Playback helpers
+    public func onPlaybackStateChanged(callback: @escaping () -> Void) -> () -> Void {
+        let id = UUID()
+        playbackStateListeners[id] = callback
+        return { [weak self] in self?.playbackStateListeners.removeValue(forKey: id) }
+    }
+
+    public func onPlaybackError(callback: @escaping () -> Void) -> () -> Void {
+        let id = UUID()
+        playbackErrorListeners[id] = callback
+        return { [weak self] in self?.playbackErrorListeners.removeValue(forKey: id) }
+    }
+
+    public func onRemoteCommand(callback: @escaping () -> Void) -> () -> Void {
+        let id = UUID()
+        remoteCommandListeners[id] = callback
+        return { [weak self] in self?.remoteCommandListeners.removeValue(forKey: id) }
+    }
+
+    public func getLastErrorMessage() throws -> String {
+        return lastErrorMessage
+    }
+
+    public func getLastRemoteCommand() throws -> String {
+        return lastRemoteCommand
+    }
+
+    public func getLastRemoteValue() throws -> Double {
+        return lastRemoteValue
+    }
+
+    // MARK: - Helpers
 
     private var activePlayer: AVPlayer {
-        legacyQueuePlayer ?? player
+        queuePlayer ?? player
     }
 
-    private func loadTrack(at index: Int, autoPlay: Bool) {
-        guard index >= 0, index < gaplessTracks.count else { return }
-        let track = gaplessTracks[index]
-        guard let url = URL(string: track.hlsUrl), !track.hlsUrl.isEmpty else {
-            print("MyNativeAudio: missing hlsUrl for track \(track.title)")
+    private func mapState() -> String {
+        if let item = activePlayer.currentItem, item.status == .failed {
+            return "error"
+        }
+        if isPlaying() { return "playing" }
+        if pendingAutoPlay { return "buffering" }
+        if activePlayer.currentItem == nil { return "idle" }
+        if activePlayer.currentItem?.status == .readyToPlay {
+            return playWhenReadyFlag ? "buffering" : "paused"
+        }
+        return "loading"
+    }
+
+    private func emitState(_ state: String) {
+        if state == lastState { return }
+        lastState = state
+        playbackStateListeners.values.forEach { $0() }
+    }
+
+    private func emitRemote(_ command: String, value: Double = 0) {
+        lastRemoteCommand = command
+        lastRemoteValue = value
+        remoteCommandListeners.values.forEach { $0() }
+    }
+
+    private static func resolveURL(_ raw: String) -> URL? {
+        if raw.hasPrefix("file://") || raw.hasPrefix("http://") || raw.hasPrefix("https://") || raw.hasPrefix("content://") {
+            return URL(string: raw)
+        }
+        if raw.hasPrefix("/") {
+            return URL(fileURLWithPath: raw)
+        }
+        return URL(string: raw)
+    }
+
+    private func teardownQueuePlayer() {
+        stopPrebufferingObserver()
+        if timeObserverPlayer === queuePlayer {
+            removePeriodicTimeObserver()
+        }
+        queueCurrentItemObservation?.invalidate()
+        queueCurrentItemObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        queuePlayer?.pause()
+        queuePlayer?.removeAllItems()
+        queuePlayer = nil
+        allQueueItems = []
+        prerolledItem = nil
+    }
+
+    private func makePlayerItem(url: URL) -> AVPlayerItem {
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = forwardBufferDurationSeconds
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+        if #available(iOS 15.0, *) {
+            item.startsOnFirstEligibleVariant = true
+        }
+        return item
+    }
+
+    private func queueIndex(for item: AVPlayerItem?) -> Int? {
+        guard let item = item else { return nil }
+        return allQueueItems.firstIndex(where: { $0 === item })
+    }
+
+    private func setupQueuePlayer(startingAt index: Int, autoPlay: Bool) {
+        guard !queueUrls.isEmpty else {
+            teardownQueuePlayer()
+            player.replaceCurrentItem(with: nil)
+            emitState("idle")
             return
         }
+
+        let start = max(0, min(index, queueUrls.count - 1))
+        let preservedVolume = queuePlayer?.volume ?? player.volume
+        teardownQueuePlayer()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+
+        allQueueItems = queueUrls.map { makePlayerItem(url: $0) }
+        guard start < allQueueItems.count else { return }
+
+        let queuedItems = Array(allQueueItems[start...])
+        let qp = AVQueuePlayer(items: queuedItems)
+        qp.actionAtItemEnd = .advance
+        qp.automaticallyWaitsToMinimizeStalling = false
+        qp.volume = preservedVolume
+
+        queuePlayer = qp
+        activeTrackIndex = start
+        legacyIndex = start
         pendingAutoPlay = autoPlay
-        replaceItem(url: url, autoPlay: autoPlay)
-        updateNowPlayingForActiveTrack()
+
+        attachTimeObserver(to: qp)
+        observeQueuePlayer()
+        observeCurrentItemStatus(qp.currentItem)
+        startPrebufferingNextItem()
+
+        if isGaplessMode {
+            updateNowPlayingForActiveTrack()
+        }
+
+        if autoPlay, qp.currentItem?.status == .readyToPlay {
+            qp.rate = playbackRate
+            qp.play()
+            emitState("playing")
+        } else if autoPlay {
+            emitState("buffering")
+        }
     }
 
-    private func replaceItem(url: URL, autoPlay: Bool) {
-        pendingAutoPlay = autoPlay
-        itemStatusObservation?.invalidate()
+    private func advanceQueueToNextTrack() {
+        guard activeTrackIndex + 1 < queueUrls.count else { return }
 
-        let item = AVPlayerItem(url: url)
-        player.replaceCurrentItem(with: item)
+        if let qp = queuePlayer, qp.items().count > 1 {
+            prerolledItem = nil
+            qp.advanceToNextItem()
+            play()
+            return
+        }
+
+        seekToTrack(index: Double(activeTrackIndex + 1))
+        play()
+    }
+
+    private func observeQueuePlayer() {
+        queueCurrentItemObservation?.invalidate()
+        queueCurrentItemObservation = queuePlayer?.observe(\.currentItem, options: [.new, .initial]) {
+            [weak self] qp, _ in
+            guard let self = self else { return }
+
+            self.observeCurrentItemStatus(qp.currentItem)
+            self.prerolledItem = nil
+
+            guard let idx = self.queueIndex(for: qp.currentItem) else { return }
+            let changed = self.activeTrackIndex != idx
+            self.activeTrackIndex = idx
+            self.legacyIndex = idx
+            if self.isGaplessMode {
+                self.updateNowPlayingForActiveTrack()
+            }
+            if changed {
+                self.activeTrackChangedListeners.values.forEach { $0() }
+            }
+        }
+    }
+
+    private func observeCurrentItemStatus(_ item: AVPlayerItem?) {
+        itemStatusObservation?.invalidate()
+        guard let item = item else { return }
 
         itemStatusObservation = item.observe(\.status, options: [.new, .initial]) { [weak self] item, _ in
             guard let self = self else { return }
             switch item.status {
             case .readyToPlay:
                 self.startPlaybackIfReady()
+                self.prebufferUpcomingItemIfNeeded()
+                self.emitState(self.mapState())
             case .failed:
                 self.pendingAutoPlay = false
-                print("MyNativeAudio: playback failed - \(item.error?.localizedDescription ?? "unknown")")
+                self.lastErrorMessage = item.error?.localizedDescription ?? "unknown"
+                self.playbackErrorListeners.values.forEach { $0() }
+                self.emitState("error")
             default:
                 break
             }
         }
     }
 
-    private func startPlaybackIfReady() {
-        guard pendingAutoPlay else { return }
-        guard let item = player.currentItem, item.status == .readyToPlay else { return }
+    private func replaceItem(url: URL, autoPlay: Bool) {
+        pendingAutoPlay = autoPlay
+        teardownQueuePlayer()
+        attachTimeObserver(to: player)
+        emitState("buffering")
 
-        pendingAutoPlay = false
-        player.play()
-        updateNowPlayingPlaybackState()
+        let item = AVPlayerItem(url: url)
+        player.replaceCurrentItem(with: item)
+        observeCurrentItemStatus(item)
     }
 
-    private func advanceToNextGaplessTrack() {
-        let nextIndex = activeTrackIndex + 1
-        guard nextIndex < gaplessTracks.count else {
-            DispatchQueue.main.async { [weak self] in
-                self?.queueEndedListeners.values.forEach { $0() }
-            }
-            return
-        }
+    private func startPlaybackIfReady() {
+        guard pendingAutoPlay else { return }
+        guard let item = activePlayer.currentItem, item.status == .readyToPlay else { return }
 
-        activeTrackIndex = nextIndex
-        loadTrack(at: nextIndex, autoPlay: true)
+        pendingAutoPlay = false
+        activePlayer.rate = playbackRate
+        activePlayer.play()
+        updateNowPlayingPlaybackState()
+        emitState("playing")
+    }
+
+    private func advanceToNextQueueUrl() {
+        advanceQueueToNextTrack()
         DispatchQueue.main.async { [weak self] in
             self?.trackEndListeners.values.forEach { $0() }
             self?.activeTrackChangedListeners.values.forEach { $0() }
         }
     }
 
+    private func handleQueueEndOrRepeat() {
+        switch repeatModeValue {
+        case "track":
+            seek(seconds: 0)
+            play()
+        case "queue":
+            if !queueUrls.isEmpty {
+                setupQueuePlayer(startingAt: 0, autoPlay: true)
+                activeTrackChangedListeners.values.forEach { $0() }
+            }
+        default:
+            DispatchQueue.main.async { [weak self] in
+                self?.queueEndedListeners.values.forEach { $0() }
+                self?.emitState("ended")
+            }
+        }
+    }
+
     private func configureAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetooth, .allowBluetoothA2DP])
+            try session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothHFP, .allowBluetoothA2DP])
             try session.setActive(true)
         } catch {
             print("Audio session error:", error.localizedDescription)
@@ -396,11 +792,27 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     private func removeObservers() {
         NotificationCenter.default.removeObserver(self)
+        stopPrebufferingObserver()
+        removePeriodicTimeObserver()
+        queueCurrentItemObservation?.invalidate()
         itemStatusObservation?.invalidate()
-        if let observer = timeObserver {
-            player.removeTimeObserver(observer)
-            timeObserver = nil
+    }
+
+    private func removePeriodicTimeObserver() {
+        if let observer = timeObserver, let owner = timeObserverPlayer {
+            owner.removeTimeObserver(observer)
         }
+        timeObserver = nil
+        timeObserverPlayer = nil
+    }
+
+    private func removePrebufferTimeObserver() {
+        if let observer = prebufferTimeObserver, let owner = prebufferObserverPlayer {
+            owner.removeTimeObserver(observer)
+        }
+        prebufferTimeObserver = nil
+        prebufferObserverPlayer = nil
+        prerolledItem = nil
     }
 
     @objc private func handleInterruption(notification: Notification) {
@@ -417,51 +829,89 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     }
 
     @objc private func itemDidFinish(notification: Notification) {
-        guard let finishedItem = notification.object as? AVPlayerItem,
-              finishedItem == player.currentItem else { return }
+        guard let finishedItem = notification.object as? AVPlayerItem else { return }
 
-        if isGaplessMode {
-            advanceToNextGaplessTrack()
+        if queuePlayer != nil {
+            trackEndListeners.values.forEach { $0() }
+            if queuePlayer?.currentItem == nil {
+                handleQueueEndOrRepeat()
+            }
             return
         }
 
-        DispatchQueue.main.async { [weak self] in
-            self?.trackEndListeners.values.forEach { $0() }
-        }
+        guard finishedItem == player.currentItem else { return }
+        advanceToNextQueueUrl()
     }
 
     private func observePlayback() {
-        if let observer = timeObserver {
-            player.removeTimeObserver(observer)
-        }
+        attachTimeObserver(to: player)
+    }
+
+    private func attachTimeObserver(to observedPlayer: AVPlayer) {
+        removePeriodicTimeObserver()
+
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
+        timeObserver = observedPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) {
+            [weak self] _ in
             self?.updateNowPlayingElapsedTime()
         }
+        timeObserverPlayer = observedPlayer
+    }
+
+    private func startPrebufferingNextItem() {
+        removePrebufferTimeObserver()
+        guard let qp = queuePlayer else { return }
+
+        let interval = CMTime(seconds: 1.0, preferredTimescale: 600)
+        prebufferTimeObserver = qp.addPeriodicTimeObserver(forInterval: interval, queue: .main) {
+            [weak self] _ in
+            self?.prebufferUpcomingItemIfNeeded()
+        }
+        prebufferObserverPlayer = qp
+        prebufferUpcomingItemIfNeeded()
+    }
+
+    private func stopPrebufferingObserver() {
+        removePrebufferTimeObserver()
+    }
+
+    private func prebufferUpcomingItemIfNeeded() {
+        guard let qp = queuePlayer else { return }
+
+        let queuedItems = qp.items()
+        guard queuedItems.count >= 2,
+              let currentItem = qp.currentItem,
+              let currentQueueIndex = queuedItems.firstIndex(where: { $0 === currentItem })
+        else { return }
+
+        let nextItem = queuedItems[currentQueueIndex + 1]
+        guard nextItem.status != .failed else { return }
+        if prerolledItem === nextItem, nextItem.status == .readyToPlay { return }
+
+        let duration = CMTimeGetSeconds(currentItem.duration)
+        let position = CMTimeGetSeconds(qp.currentTime())
+        let remaining = duration - position
+        let shouldPreroll = nextItem.status != .readyToPlay
+            || (remaining.isFinite && remaining <= prebufferLeadTimeSeconds)
+
+        guard shouldPreroll else { return }
+
+        prerolledItem = nextItem
+        nextItem.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+        nextItem.preferredForwardBufferDuration = forwardBufferDurationSeconds
     }
 
     // MARK: - Now Playing
 
-    private var nowPlayingInfo: [String: Any] = [:]
-
     private func updateNowPlayingForActiveTrack() {
         guard isGaplessMode, activeTrackIndex < gaplessTracks.count else { return }
         let track = gaplessTracks[activeTrackIndex]
-        nowPlayingInfo[MPMediaItemPropertyTitle] = track.title
-        nowPlayingInfo[MPMediaItemPropertyArtist] = track.artist.isEmpty ? album?.artist : track.artist
-        nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = track.duration
-        if !track.artwork.isEmpty, let url = URL(string: track.artwork) {
-            URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-                guard let data = data, let image = UIImage(data: data) else { return }
-                DispatchQueue.main.async {
-                    self?.nowPlayingInfo[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = self?.nowPlayingInfo
-                }
-            }.resume()
-        }
-        updateNowPlayingElapsedTime()
-        updateNowPlayingPlaybackState()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+        updateNowPlayingMetadata(
+            title: track.title,
+            artist: track.artist.isEmpty ? (album?.artist ?? "") : track.artist,
+            artworkUrl: track.artwork,
+            duration: track.duration
+        )
     }
 
     private func updateNowPlayingElapsedTime() {
@@ -471,7 +921,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     }
 
     private func updateNowPlayingPlaybackState() {
-        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying() ? 1.0 : 0.0
+        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying() ? Double(playbackRate) : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
     }
 
@@ -482,31 +932,48 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         commandCenter.nextTrackCommand.isEnabled = true
         commandCenter.previousTrackCommand.isEnabled = true
         commandCenter.changePlaybackPositionCommand.isEnabled = true
+        commandCenter.stopCommand.isEnabled = true
 
         commandCenter.playCommand.addTarget { [weak self] _ in
+            self?.emitRemote("play")
             self?.play()
             return .success
         }
         commandCenter.pauseCommand.addTarget { [weak self] _ in
+            self?.emitRemote("pause")
             self?.pause()
+            return .success
+        }
+        commandCenter.stopCommand.addTarget { [weak self] _ in
+            self?.emitRemote("stop")
+            self?.stop()
             return .success
         }
         commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self = self else { return .commandFailed }
-            self.isPlaying() ? self.pause() : self.play()
+            if self.isPlaying() {
+                self.emitRemote("pause")
+                self.pause()
+            } else {
+                self.emitRemote("play")
+                self.play()
+            }
             return .success
         }
         commandCenter.nextTrackCommand.addTarget { [weak self] _ in
+            self?.emitRemote("next")
             self?.next()
             return .success
         }
         commandCenter.previousTrackCommand.addTarget { [weak self] _ in
+            self?.emitRemote("previous")
             self?.previous()
             return .success
         }
         commandCenter.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let self = self,
                   let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            self.emitRemote("seek", value: e.positionTime)
             self.seek(seconds: e.positionTime)
             return .success
         }

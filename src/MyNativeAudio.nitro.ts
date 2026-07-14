@@ -42,6 +42,15 @@ export interface MyNativeAudio
   load(urlString: string): void;
   loadQueue(urls: string[]): void;
 
+  // RNTP-style queue mutate (URL-based)
+  setQueueUrls(urls: string[], startIndex: number): void;
+  addUrls(urls: string[], insertBeforeIndex: number): void;
+  removeIndexes(indexes: number[]): void;
+  moveTrack(fromIndex: number, toIndex: number): void;
+  resetQueue(): void;
+  skipTo(index: number): void;
+  removeUpcomingTracks(): void;
+
   // Transport
   play(): void;
   pause(): void;
@@ -53,6 +62,15 @@ export interface MyNativeAudio
   duration(): number;
   currentTime(): number;
   currentIndexValue(): number;
+  buffered(): number;
+  getPlaybackStateValue(): string;
+  getPlayWhenReady(): boolean;
+  setPlayWhenReady(value: boolean): void;
+  getRate(): number;
+  setRate(rate: number): void;
+  getRepeatModeValue(): string;
+  setRepeatModeValue(mode: string): void;
+  retry(): void;
 
   // Volume
   setVolume(value: number): void;
@@ -64,8 +82,24 @@ export interface MyNativeAudio
   toggleMute(): void;
   isMutedValue(): boolean;
 
+  // Now playing metadata for notifications / lock screen
+  updateNowPlayingMetadata(
+    title: string,
+    artist: string,
+    artworkUrl: string,
+    duration: number
+  ): void;
+
   // Events
+  // Note: avoid (string) => void callbacks — Nitrogen generates Func_void_std__string
+  // which breaks Swift↔C++ interop because `__` is reserved in C++ identifiers.
   onTrackEnd(callback: () => void): () => void;
   onActiveTrackChanged(callback: () => void): () => void;
   onPlaybackQueueEnded(callback: () => void): () => void;
+  onPlaybackStateChanged(callback: () => void): () => void;
+  onPlaybackError(callback: () => void): () => void;
+  onRemoteCommand(callback: () => void): () => void;
+  getLastErrorMessage(): string;
+  getLastRemoteCommand(): string;
+  getLastRemoteValue(): number;
 }

@@ -12,22 +12,30 @@ import {
   play,
   prev,
   seekToTrack,
+  setupPlayer,
 } from 'react-native-my-native-audio';
 import type { AlbumMetadata, GaplessTrack } from 'react-native-my-native-audio';
-import { useQueueNext, useQueuePrev, useSetQueue } from '../store/queue-store';
+import {
+  useGetCurrentQueue,
+  useQueueNext,
+  useQueuePrev,
+  useSetQueue,
+} from '../store/queue-store';
 
 export function useAudioPlayer() {
   const set = usePlayerStore((s) => s.set);
   const isPlaying = useGetIsPlaying();
   const currentTrack = useGetCurrentTrack();
   const setQueue = useSetQueue();
+  const queue = useGetCurrentQueue();
   const nextState = useQueueNext();
   const prevState = useQueuePrev();
 
   const loadGaplessAlbum = useCallback(
-    (album: AlbumMetadata, tracks: GaplessTrack[], uiTracks: ITrack[]) => {
+    async (album: AlbumMetadata, tracks: GaplessTrack[], uiTracks: ITrack[]) => {
+      await setupPlayer();
       loadAlbum(album, tracks);
-      setQueue(uiTracks);
+      setQueue(uiTracks, 0);
       set({ currentTrack: uiTracks[0] ?? null, isPlaying: true });
       play();
     },
@@ -44,7 +52,12 @@ export function useAudioPlayer() {
       }
       return;
     }
-    seekToTrack(track.index - 1);
+
+    // Use playlist position (0-based), not API track.index (often 1-based).
+    const playlistIndex = queue.findIndex((t) => t.id === track.id);
+    const index = playlistIndex >= 0 ? playlistIndex : Math.max(0, track.index - 1);
+    seekToTrack(index);
+    setQueue(queue, index);
     play();
     set({ currentTrack: track, isPlaying: true });
   };
@@ -76,7 +89,8 @@ export function useAudioPlayer() {
     const track = nextState();
     if (track) {
       set({ currentTrack: track });
-      seekToTrack(track.index - 1);
+      const playlistIndex = queue.findIndex((t) => t.id === track.id);
+      seekToTrack(playlistIndex >= 0 ? playlistIndex : Math.max(0, track.index - 1));
       play();
     } else {
       next();
@@ -84,6 +98,7 @@ export function useAudioPlayer() {
   };
 
   const handleAutoNext = () => {
+    // Keep queue-store index in sync when native advances naturally.
     const track = nextState();
     if (track) {
       set({ currentTrack: track });
@@ -94,7 +109,8 @@ export function useAudioPlayer() {
     const track = prevState();
     if (track) {
       set({ currentTrack: track });
-      seekToTrack(track.index - 1);
+      const playlistIndex = queue.findIndex((t) => t.id === track.id);
+      seekToTrack(playlistIndex >= 0 ? playlistIndex : Math.max(0, track.index - 1));
     } else {
       prev();
     }

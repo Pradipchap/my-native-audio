@@ -7,9 +7,9 @@ import {
   TouchableOpacity,
 } from 'react-native';
 
-import MyNativeAudioHybridObject, {
+import TrackPlayer, {
+  Event,
   duration,
-  getActiveTrackIndex,
   getTrackProgress,
   isPlaying,
   increaseVolume,
@@ -34,7 +34,7 @@ import { useAudioPlayer } from './hooks/use-audio-player';
 import type { ITrack, TracksResponse } from '../types';
 import { toAlbumMetadata, toGaplessTracks, toUiTracks } from '../types';
 
-const API_BASE_URL = 'http://192.168.1.70:3456';
+const API_BASE_URL = 'http://192.168.9.48:3456';
 
 const client = new QueryClient();
 
@@ -42,7 +42,7 @@ function X() {
   const set = useSetPlayer();
   const loadedRef = useRef(false);
   const uiTracksRef = useRef<ITrack[]>([]);
-  const { loadGaplessAlbum, playTrack, handleAutoNext } = useAudioPlayer();
+  const { loadGaplessAlbum, playTrack } = useAudioPlayer();
   const currentTrackPlaying = useGetIsPlaying();
   const currentTrack = useGetCurrentTrack();
   const [time, setTime] = useState(0);
@@ -64,6 +64,12 @@ function X() {
       }
     },
   });
+
+  useEffect(() => {
+    TrackPlayer.setupPlayer().then(() =>
+      TrackPlayer.updateOptions({ progressUpdateEventInterval: 1 })
+    );
+  }, []);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -103,32 +109,44 @@ function X() {
   }, [data, loadGaplessAlbum, set]);
 
   useEffect(() => {
-    const unsubTrackEnd = MyNativeAudioHybridObject.onTrackEnd(() => {
-      handleAutoNext();
-    });
-
-    const unsubActiveTrack = MyNativeAudioHybridObject.onActiveTrackChanged(
-      () => {
-        const index = getActiveTrackIndex();
-        const track = uiTracksRef.current[index];
-        if (track) {
-          set({ currentTrack: track });
+    const subs = [
+      TrackPlayer.addEventListener(
+        Event.PlaybackActiveTrackChanged,
+        async (payload) => {
+          const index =
+            typeof payload?.index === 'number'
+              ? payload.index
+              : await TrackPlayer.getActiveTrackIndex();
+          if (typeof index !== 'number') return;
+          const track = uiTracksRef.current[index];
+          if (track) {
+            set({ currentTrack: track, isPlaying: true });
+          }
         }
-      }
-    );
-
-    const unsubQueueEnded = MyNativeAudioHybridObject.onPlaybackQueueEnded(
-      () => {
+      ),
+      TrackPlayer.addEventListener(Event.PlaybackQueueEnded, () => {
         set({ isPlaying: false });
-      }
-    );
+      }),
+      TrackPlayer.addEventListener(Event.RemotePlay, () => {
+        TrackPlayer.play();
+        set({ isPlaying: true });
+      }),
+      TrackPlayer.addEventListener(Event.RemotePause, () => {
+        TrackPlayer.pause();
+        set({ isPlaying: false });
+      }),
+      TrackPlayer.addEventListener(Event.RemoteNext, () => {
+        TrackPlayer.skipToNext();
+      }),
+      TrackPlayer.addEventListener(Event.RemotePrevious, () => {
+        TrackPlayer.skipToPrevious();
+      }),
+    ];
 
     return () => {
-      unsubTrackEnd();
-      unsubActiveTrack();
-      unsubQueueEnded();
+      subs.forEach((s) => s.remove());
     };
-  }, [handleAutoNext, set]);
+  }, [set]);
 
   if (error) {
     return (

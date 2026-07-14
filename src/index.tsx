@@ -1,15 +1,71 @@
-import { NitroModules } from 'react-native-nitro-modules';
 import type {
   AlbumMetadata,
   GaplessTrack,
-  MyNativeAudio,
   TrackProgress,
 } from './MyNativeAudio.nitro';
+import { native } from './trackPlayer/native';
+import { syncQueueFromGaplessTracks } from './trackPlayer/trackPlayer';
 
 export type { AlbumMetadata, GaplessTrack, TrackProgress };
 
-const MyNativeAudioHybridObject =
-  NitroModules.createHybridObject<MyNativeAudio>('MyNativeAudio');
+export {
+  default as TrackPlayer,
+  default,
+  Event,
+  State,
+  Capability,
+  RepeatMode,
+  AppKilledPlaybackBehavior,
+  useTrackPlayerEvents,
+  useProgress,
+  usePlaybackState,
+  useActiveTrack,
+  setupPlayer,
+  updateOptions,
+  registerPlaybackService,
+  addEventListener,
+  add,
+  setQueue,
+  remove,
+  removeUpcomingTracks,
+  move,
+  reset,
+  getQueue,
+  getTrack,
+  getActiveTrack,
+  getActiveTrackIndex as getActiveTrackIndexAsync,
+  getProgress,
+  getPlaybackState,
+  getPlayWhenReady,
+  setPlayWhenReady,
+  play as playAsync,
+  pause as pauseAsync,
+  stop as stopAsync,
+  retry,
+  seekTo,
+  skip,
+  skipToNext,
+  skipToPrevious,
+  getRate,
+  setRate,
+  getVolume as getVolumeAsync,
+  setVolume,
+  getRepeatMode,
+  setRepeatMode,
+  updateNowPlayingMetadata,
+  updateMetadataForTrack,
+} from './trackPlayer';
+
+export type {
+  Track,
+  AddTrack,
+  Progress,
+  PlaybackState,
+  PlayerOptions,
+  UpdateOptions,
+  NowPlayingMetadata,
+  ServiceHandler,
+} from './trackPlayer';
 
 function normalizeAlbum(album: AlbumMetadata): AlbumMetadata {
   return {
@@ -22,7 +78,10 @@ function normalizeAlbum(album: AlbumMetadata): AlbumMetadata {
   };
 }
 
-function normalizeTrack(track: GaplessTrack, fallbackIndex: number): GaplessTrack {
+function normalizeGaplessTrack(
+  track: GaplessTrack,
+  fallbackIndex: number
+): GaplessTrack {
   return {
     id: track.id ?? String(fallbackIndex),
     index: track.index ?? fallbackIndex + 1,
@@ -35,103 +94,117 @@ function normalizeTrack(track: GaplessTrack, fallbackIndex: number): GaplessTrac
   };
 }
 
+/** Gapless album helper (extension beyond RNTP). */
 export function loadAlbum(album: AlbumMetadata, tracks: GaplessTrack[]) {
   let cumulativeStart = 0;
   const normalizedTracks = tracks.map((track, index) => {
     const startTime = track.startTime ?? cumulativeStart;
     cumulativeStart = startTime + (track.duration ?? 0);
-    return normalizeTrack({ ...track, startTime }, index);
+    return normalizeGaplessTrack({ ...track, startTime }, index);
   });
 
-  MyNativeAudioHybridObject.loadAlbum(normalizeAlbum(album), normalizedTracks);
+  native.loadAlbum(normalizeAlbum(album), normalizedTracks);
+  syncQueueFromGaplessTracks(
+    normalizedTracks.map((track) => ({
+      id: track.id,
+      url: track.hlsUrl,
+      title: track.title,
+      artist: track.artist,
+      artwork: track.artwork,
+      duration: track.duration,
+      type: 'hls' as const,
+    }))
+  );
 }
 
 export function loadHls(hlsUrl: string) {
-  MyNativeAudioHybridObject.loadHls(hlsUrl);
+  native.loadHls(hlsUrl);
 }
 
 export function setTrackMap(tracks: GaplessTrack[]) {
-  MyNativeAudioHybridObject.setTrackMap(tracks);
+  native.setTrackMap(tracks);
 }
 
+/** Sync helper kept for existing example code. */
 export function getActiveTrackIndex() {
-  return MyNativeAudioHybridObject.getActiveTrackIndex();
+  return native.getActiveTrackIndex();
 }
 
 export function getTrackProgress(): TrackProgress {
-  return MyNativeAudioHybridObject.getTrackProgress();
+  return native.getTrackProgress();
 }
 
 export function seekToTrack(index: number) {
-  MyNativeAudioHybridObject.seekToTrack(index);
+  native.seekToTrack(index);
 }
 
 export function skipToNextTrack() {
-  MyNativeAudioHybridObject.skipToNextTrack();
+  native.skipToNextTrack();
 }
 
 export function skipToPreviousTrack() {
-  MyNativeAudioHybridObject.skipToPreviousTrack();
+  native.skipToPreviousTrack();
 }
 
 export function load(url: string) {
-  MyNativeAudioHybridObject.load(url);
+  native.load(url);
 }
 
 export function loadQueue(urls: string[]) {
-  MyNativeAudioHybridObject.loadQueue(urls);
+  native.loadQueue(urls);
 }
 
 export function play() {
-  MyNativeAudioHybridObject.play();
+  native.play();
 }
 
 export function pause() {
-  MyNativeAudioHybridObject.pause();
+  native.pause();
 }
 
 export function stop() {
-  MyNativeAudioHybridObject.stop();
+  native.stop();
 }
 
 export function seek(time: number) {
-  MyNativeAudioHybridObject.seek(Math.max(0, time));
+  native.seek(Math.max(0, time));
 }
 
 export function duration() {
-  return MyNativeAudioHybridObject.duration();
+  return native.duration();
 }
 
 export function currentTime() {
-  return MyNativeAudioHybridObject.currentTime();
+  return native.currentTime();
 }
 
 export function isPlaying() {
-  return MyNativeAudioHybridObject.isPlaying();
+  return native.isPlaying();
 }
 
 export function next() {
-  MyNativeAudioHybridObject.next();
+  native.next();
 }
 
 export function prev() {
-  MyNativeAudioHybridObject.previous();
+  native.previous();
 }
 
 export function increaseVolume(step?: number) {
-  MyNativeAudioHybridObject.increaseVolume(step ?? 0.1);
+  native.increaseVolume(step ?? 0.1);
 }
 
 export function decreaseVolume(step?: number) {
-  MyNativeAudioHybridObject.decreaseVolume(step ?? 0.1);
+  native.decreaseVolume(step ?? 0.1);
 }
 
 export function getVolume() {
-  return MyNativeAudioHybridObject.volume();
+  return native.volume();
 }
 
 export function toggleMute() {
-  MyNativeAudioHybridObject.toggleMute();
+  native.toggleMute();
 }
 
-export default MyNativeAudioHybridObject;
+/** Direct HybridObject for advanced/custom usage. */
+export { native as MyNativeAudioHybridObject };
