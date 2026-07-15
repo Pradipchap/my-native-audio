@@ -221,6 +221,9 @@ export async function updateOptions(options: UpdateOptions = {}): Promise<void> 
     setProgressIntervalMs(options.progressUpdateEventInterval);
     restartProgressTimer();
   }
+  if (typeof options.crossfadeDuration === 'number') {
+    native.setCrossfadeDuration(Math.max(0, options.crossfadeDuration));
+  }
 }
 
 export function registerPlaybackService(factory: () => ServiceHandler): void {

@@ -628,6 +628,16 @@ class MyNativeAudio : HybridMyNativeAudioSpec() {
         }
     }
 
+    // MARK: - Crossfade extension (iOS implements; Android stores for API parity)
+
+    private var crossfadeDurationSeconds: Double = 0.0
+
+    override fun setCrossfadeDuration(seconds: Double) {
+        crossfadeDurationSeconds = seconds.coerceAtLeast(0.0)
+    }
+
+    override fun getCrossfadeDuration(): Double = crossfadeDurationSeconds
+
     // MARK: - Volume
 
     override fun setVolume(value: Double) {

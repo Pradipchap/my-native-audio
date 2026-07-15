@@ -72,6 +72,10 @@ export interface MyNativeAudio
   setRepeatModeValue(mode: string): void;
   retry(): void;
 
+  // Extensions — crossfade between queued items (0 disables)
+  setCrossfadeDuration(seconds: number): void;
+  getCrossfadeDuration(): number;
+
   // Volume
   setVolume(value: number): void;
   volume(): number;

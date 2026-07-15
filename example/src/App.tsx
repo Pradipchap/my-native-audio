@@ -67,7 +67,10 @@ function X() {
 
   useEffect(() => {
     TrackPlayer.setupPlayer().then(() =>
-      TrackPlayer.updateOptions({ progressUpdateEventInterval: 1 })
+      TrackPlayer.updateOptions({
+        progressUpdateEventInterval: 1,
+        crossfadeDuration: 0.18,
+      })
     );
   }, []);
 

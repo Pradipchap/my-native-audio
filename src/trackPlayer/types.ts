@@ -57,6 +57,8 @@ export interface UpdateOptions {
   forwardJumpInterval?: number;
   backwardJumpInterval?: number;
   alwaysPauseOnInterruption?: boolean;
+  /** Extension: overlap next track (seconds). `0` disables. Default `0.12` on iOS. */
+  crossfadeDuration?: number;
 }
 
 export interface NowPlayingMetadata {
