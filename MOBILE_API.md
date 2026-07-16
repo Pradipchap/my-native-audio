@@ -7,9 +7,9 @@ This document describes the HTTP API and HLS playback contract for integrating *
 The server exposes:
 
 1. A **metadata API** (`GET /tracks`) — album info, track list, and timing offsets.
-2. A **single gapless HLS stream** — one playlist for the entire album (not one playlist per track).
+2. **Per-track HLS streams** — one `.m3u8` playlist per track (not one playlist for the entire album).
 
-**Important:** For gapless playback, the mobile player must use **one** `AVPlayer` / `ExoPlayer` instance pointed at `album.hlsUrl`. Do **not** load a separate HLS URL per track.
+**Important:** For gapless playback, the mobile player must queue every track’s `hlsUrl` in order into **one** `AVQueuePlayer` / ExoPlayer playlist instance. Do **not** play a single album-wide HLS URL and seek by `startTime`.
 
 | Item | Value |
 |------|-------|
@@ -65,7 +65,7 @@ Primary endpoint for the mobile app. Call this on launch (or when refreshing the
     "title": "The Wall",
     "artist": "Pink Floyd",
     "coverUrl": "http://192.168.9.20:3456/cover.jpg",
-    "hlsUrl": "http://192.168.9.20:3456/hls/the-wall/album.m3u8",
+    "hlsUrl": null,
     "totalDuration": 4861.373334
   },
   "count": 26,
@@ -77,7 +77,7 @@ Primary endpoint for the mobile app. Call this on launch (or when refreshing the
       "filename": "01 Pink Floyd - In the Flesh_.flac",
       "duration": 198.8,
       "startTime": 0,
-      "hlsUrl": "http://192.168.8.20:3456/hls/the-wall/album.m3u8"
+      "hlsUrl": "http://192.168.9.20:3456/hls/the-wall/01-in-the-flesh_.m3u8"
     },
     {
       "index": 2,
@@ -86,7 +86,7 @@ Primary endpoint for the mobile app. Call this on launch (or when refreshing the
       "filename": "02 Pink Floyd - The Thin Ice.flac",
       "duration": 146.933333,
       "startTime": 198.8,
-      "hlsUrl": "http://192.168.9.20:3456/hls/the-wall/album.m3u8"
+      "hlsUrl": "http://192.168.9.20:3456/hls/the-wall/02-the-thin-ice.m3u8"
     }
   ]
 }
@@ -126,7 +126,7 @@ Primary endpoint for the mobile app. Call this on launch (or when refreshing the
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `hlsReady` | `boolean` | `true` if `album.m3u8` exists and playback is possible |
+| `hlsReady` | `boolean` | `true` if per-track `.m3u8` playlists exist and playback is possible |
 | `album` | `object` | Album metadata |
 | `count` | `number` | Number of tracks |
 | `tracks` | `array` | Ordered track list (disc order) |
@@ -140,7 +140,7 @@ Primary endpoint for the mobile app. Call this on launch (or when refreshing the
 | `title` | `string` | Display title |
 | `artist` | `string` | Artist name |
 | `coverUrl` | `string` | Absolute URL to JPEG cover art |
-| `hlsUrl` | `string \| null` | **Play this URL** for gapless album playback |
+| `hlsUrl` | `string \| null` | Optional; not used for playback. Prefer each track’s `hlsUrl` |
 | `totalDuration` | `number` | Album length in **seconds** (float) |
 
 ### `tracks[]`
@@ -152,42 +152,42 @@ Primary endpoint for the mobile app. Call this on launch (or when refreshing the
 | `title` | `string` | Display title (track number and `"Pink Floyd - "` stripped) |
 | `filename` | `string` | Original source filename |
 | `duration` | `number` | Track length in **seconds** (float) |
-| `startTime` | `number` | Offset from album start in **seconds** (float) |
-| `hlsUrl` | `string` | Same URL as `album.hlsUrl` on every track |
+| `startTime` | `number` | Offset from album start in **seconds** (float); useful for UI timelines |
+| `hlsUrl` | `string` | **Play this URL** — unique HLS playlist for this track |
 
 ---
 
 ## HLS playback
 
-### Playlist URL
+### Playlist URL (per track)
 
 ```
-GET /hls/the-wall/album.m3u8
+GET /hls/the-wall/{track-slug}.m3u8
+```
+
+Examples:
+
+```
+GET /hls/the-wall/01-in-the-flesh_.m3u8
+GET /hls/the-wall/02-the-thin-ice.m3u8
 ```
 
 - **Content-Type:** `application/vnd.apple.mpegurl`
 - **Cache-Control:** `no-cache`
-- **Type:** VOD (complete album, `#EXT-X-ENDLIST` present)
+- **Type:** VOD (one track per playlist, `#EXT-X-ENDLIST` present)
 
 ### Related static files
 
-Resolved relative to the playlist directory (`/hls/the-wall/`):
+Resolved relative to each track playlist under `/hls/the-wall/`:
 
 | File | Content-Type | Role |
 |------|--------------|------|
-| `init.mp4` | `video/mp4` | fMP4 initialization segment |
-| `segment_0000.m4s` … `segment_NNNN.m4s` | `video/iso.segment` | Media segments (~6 s each) |
+| `{track}/init.mp4` (or shared init) | `video/mp4` | fMP4 initialization segment |
+| `{track}/segment_0000.m4s` … | `video/iso.segment` | Media segments (~6 s each) |
 
-**Example segment URLs**
+The player fetches segments automatically after loading that track’s `.m3u8` playlist.
 
-```
-http://192.168.9.20:3456/hls/the-wall/init.mp4
-http://192.168.9.20:3456/hls/the-wall/segment_0000.m4s
-```
-
-The player fetches these automatically after loading the `.m3u8` playlist.
-
-### Playlist snippet (what the player receives)
+### Playlist snippet (what the player receives for one track)
 
 ```text
 #EXTM3U
@@ -204,63 +204,61 @@ segment_0001.m4s
 #EXT-X-ENDLIST
 ```
 
+Tracks should use matching audio traits (AAC-LC, channels, sample rate) so the queue player can transition gaplessly.
+
 ---
 
 ## Gapless playback model
 
-All 26 tracks are encoded into **one continuous HLS stream**. There are no `#EXT-X-DISCONTINUITY` tags between songs.
+Each track is its **own HLS VOD playlist**. The mobile player enqueues all track URLs in disc order into one queue player.
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  album.m3u8  (single player item)                           │
-│  ├─ track 1  [0s ─────────────── 198.8s)                  │
-│  ├─ track 2  [198.8s ──────── 345.7s)                     │
-│  ├─ track 3  [345.7s ──────── 537.0s)                     │
-│  └─ ...                                                    │
+│  AVQueuePlayer / ExoPlayer playlist                          │
+│  ├─ item 0 → 01-….m3u8  (track 1)                            │
+│  ├─ item 1 → 02-….m3u8  (track 2)                            │
+│  ├─ item 2 → 03-….m3u8  (track 3)                            │
+│  └─ ...                                                      │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ### Recommended mobile flow
 
 1. `GET /tracks`
-2. If `hlsReady !== true`, show error / retry UI
-3. Create player with `album.hlsUrl`
+2. If `hlsReady !== true`, or no track has `hlsUrl`, show error / retry UI
+3. Create **one** queue player with `tracks.map(t => t.hlsUrl)` in order
 4. Render track list from `tracks[]`
-5. On track tap → **seek** to `track.startTime` (do not swap URL)
-6. Poll player `currentTime` to highlight the active track
+5. On track tap → **skip** to that queue index (do not seek inside a single album stream)
+6. Listen for active-item / index changes to highlight the current track
 
-### Resolve current track from playback position
-
-Given `t` = current playback time in seconds:
+### Resolve current track from queue index
 
 ```ts
-function currentTrack(tracks: Track[], t: number): Track {
-  for (let i = tracks.length - 1; i >= 0; i--) {
-    if (t >= tracks[i].startTime) return tracks[i];
-  }
-  return tracks[0];
+function currentTrack(tracks: Track[], index: number): Track {
+  return tracks[Math.max(0, Math.min(index, tracks.length - 1))];
 }
 ```
 
-### Seek to a specific track
+### Seek within the current song
 
 ```ts
-player.seek(track.startTime);
+// position relative to the active track item only
+player.seek(secondsWithinTrack);
 ```
 
 ### Track progress within the current song
 
 ```ts
-const elapsed = player.currentTime - track.startTime;
+const elapsed = player.currentTime; // time within the active media item
 const progress = elapsed / track.duration; // 0.0 – 1.0
 ```
 
 ### Next / previous track
 
 ```ts
-const next = tracks[track.index];     // index is 1-based
-const prev = tracks[track.index - 2]; // guard bounds
-player.seek(next.startTime);
+player.skipToNext();
+// or
+player.skipTo(track.index - 1); // 0-based queue index
 ```
 
 ---
@@ -281,32 +279,36 @@ Standard JPEG. Use `album.coverUrl` from `/tracks`.
 |-----------|------------|
 | `hlsReady === false` | Show "stream not ready"; server needs `npm run build:hls` |
 | `GET /tracks` → `404` | No FLAC files on server |
-| `GET /hls/.../album.m3u8` → `404` | HLS missing; show rebuild message |
+| `GET /hls/.../{track}.m3u8` → `404` | That track’s HLS missing; show rebuild message |
 | Network unreachable | Prompt user to check same Wi‑Fi / server IP |
-| Player stalls on seek | Normal for HLS; wait for buffer after `seek()` |
+| Player stalls between tracks | Next item still buffering; keep the queue player and wait |
 
 ---
 
-## iOS (AVPlayer) example
+## iOS (AVQueuePlayer) example
 
 ```swift
 // 1. Fetch metadata
 let (data, _) = try await URLSession.shared.data(from: URL(string: "\(baseUrl)/tracks")!)
 let payload = try JSONDecoder().decode(TracksResponse.self, from: data)
-guard payload.hlsReady, let hlsUrl = URL(string: payload.album.hlsUrl!) else { return }
+guard payload.hlsReady else { return }
 
-// 2. Play gapless album
-let player = AVPlayer(url: hlsUrl)
+let urls = payload.tracks.compactMap { URL(string: $0.hlsUrl) }
+guard !urls.isEmpty else { return }
+
+// 2. Queue every per-track HLS URL (gapless when codecs match)
+let items = urls.map { AVPlayerItem(url: $0) }
+let player = AVQueuePlayer(items: items)
+player.actionAtItemEnd = .advance
 player.play()
 
-// 3. Jump to track
-func playTrack(_ track: Track) {
-    let time = CMTime(seconds: track.startTime, preferredTimescale: 600)
-    player.seek(to: time)
+// 3. Jump to track by rebuilding/skipping to queue index
+func playTrack(at index: Int) {
+    // skip to queue index for that track’s hlsUrl
 }
 ```
 
-Use a periodic time observer (`addPeriodicTimeObserver`) to update the now-playing track with `currentTrack(tracks, seconds)`.
+Observe `currentItem` / item end notifications to update now-playing metadata from `tracks[index]`.
 
 ---
 
@@ -317,19 +319,20 @@ Use a periodic time observer (`addPeriodicTimeObserver`) to update the now-playi
 val payload = api.getTracks() // GET /tracks
 check(payload.hlsReady)
 
-// 2. Play gapless album
-val item = MediaItem.fromUri(payload.album.hlsUrl)
-player.setMediaItem(item)
+// 2. Queue every per-track HLS URL
+payload.tracks.forEach { track ->
+    player.addMediaItem(MediaItem.fromUri(track.hlsUrl))
+}
 player.prepare()
 player.play()
 
-// 3. Jump to track
-fun playTrack(track: Track) {
-    player.seekTo((track.startTime * 1000).toLong())
+// 3. Jump to track by queue index
+fun playTrack(index: Int) {
+    player.seekToDefaultPosition(index)
 }
 ```
 
-Use `player.addListener` + `onPositionDiscontinuity` / periodic `player.currentPosition` to update the active track in the UI.
+Use `player.addListener` + `onMediaItemTransition` to update the active track in the UI.
 
 ---
 
@@ -381,13 +384,13 @@ Replace `192.168.8.20` with your server IP from `/info`.
 |----------|-----|
 | Server info | `http://192.168.8.20:3456/info` |
 | Track list | `http://192.168.8.20:3456/tracks` |
-| Gapless HLS | `http://192.168.8.20:3456/hls/the-wall/album.m3u8` |
+| Track 1 HLS | `http://192.168.8.20:3456/hls/the-wall/01-in-the-flesh_.m3u8` |
 | Cover | `http://192.168.8.20:3456/cover.jpg` |
 
 **curl**
 
 ```bash
-curl http://192.168.8.20:3456/tracks | jq '.album.hlsUrl, .tracks[0]'
+curl http://192.168.8.20:3456/tracks | jq '.tracks[0].hlsUrl, .tracks[1].hlsUrl'
 ```
 
 ---
@@ -396,8 +399,9 @@ curl http://192.168.8.20:3456/tracks | jq '.album.hlsUrl, .tracks[0]'
 
 | Do | Don't |
 |----|-------|
-| Use `album.hlsUrl` as the only audio source | Load a different URL per track |
-| Seek with `track.startTime` for track selection | Stop/start player between tracks |
-| Use `startTime` + `duration` for UI | Assume fixed 3-minute tracks |
-| Check `hlsReady` before playing | Assume `/tracks` means stream is ready |
-| Keep one player instance for the album | Create a new player per song |
+| Queue each `track.hlsUrl` in order on one player | Play a single album-wide HLS URL |
+| Skip to queue index for track selection | Seek with `track.startTime` across one stream |
+| Keep one queue player for the album | Create a new player per song |
+| Use matching codecs across track playlists | Mix incompatible audio formats between tracks |
+| Check `hlsReady` and per-track `hlsUrl` before playing | Assume `/tracks` means every playlist is ready |
+| Use `startTime` only for UI album timelines | Treat `album.hlsUrl` as the playback source |
