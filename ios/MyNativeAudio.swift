@@ -9,8 +9,6 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     private var player = AVPlayer()
     private var queuePlayer: AVQueuePlayer?
     private var isGaplessMode = false
-    /// True gapless: one continuous HLS timeline + seek by `startTime` (see MOBILE_API.md).
-    private var isContinuousAlbum = false
 
     private var album: AlbumMetadata?
     private var gaplessTracks: [GaplessTrack] = []
@@ -26,11 +24,12 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     private var allQueueItems: [AVPlayerItem] = []
     private var prebufferTimeObserver: Any?
     private weak var prebufferObserverPlayer: AVPlayer?
-    private var prerolledItem: AVPlayerItem?
-    private let prebufferLeadTimeSeconds: Double = 15
-    private let forwardBufferDurationSeconds: Double = 30
-    /// Soft volume dip through queue advances. `0` disables. Dual-stream overlap is avoided (HLS clicks).
-    private var crossfadeDurationSeconds: Double = 0.18
+    private var prerolledItems = Set<ObjectIdentifier>()
+    private let prebufferLeadTimeSeconds: Double = 30
+    private let forwardBufferDurationSeconds: Double = 60
+    private let gaplessAudioSampleRate: Int32 = 44100
+    /// Soft volume dip through queue advances. `0` disables. Never used in gapless album mode.
+    private var crossfadeDurationSeconds: Double = 0
     private var isFadingOut = false
     private var pendingFadeIn = false
     private var volumeFadeTimer: Timer?
@@ -80,18 +79,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         activeTrackIndex = 0
         legacyIndex = 0
 
-        if Self.shouldUseContinuousAlbum(album: album, tracks: gaplessTracks),
-           let streamURL = Self.continuousStreamURL(album: album, tracks: gaplessTracks)
-        {
-            isContinuousAlbum = true
-            queueUrls = [streamURL]
-            replaceItem(url: streamURL, autoPlay: false)
-            updateNowPlayingForActiveTrack()
-            emitState("ready")
-            return
-        }
-
-        isContinuousAlbum = false
+        // MOBILE_API.md: queue each track's hlsUrl on one AVQueuePlayer (not album-wide HLS + startTime seeks).
         queueUrls = gaplessTracks.compactMap { URL(string: $0.hlsUrl) }
         setupQueuePlayer(startingAt: 0, autoPlay: false)
         emitState("ready")
@@ -99,7 +87,6 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     public func loadHls(hlsUrl: String) {
         isGaplessMode = false
-        isContinuousAlbum = false
         gaplessTracks = []
         album = nil
         teardownQueuePlayer()
@@ -122,28 +109,18 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     }
 
     public func getTrackProgress() -> TrackProgress {
-        if isContinuousAlbum {
-            let albumPos = albumTimelineTime()
-            syncActiveTrackFromAlbumPosition(emitEvents: false)
-            guard activeTrackIndex < gaplessTracks.count else {
-                return TrackProgress(position: albumPos, duration: duration(), albumPosition: albumPos)
-            }
-            let track = gaplessTracks[activeTrackIndex]
-            let trackDuration = track.duration > 0 ? track.duration : duration()
-            return TrackProgress(
-                position: max(0, albumPos - track.startTime),
-                duration: trackDuration,
-                albumPosition: albumPos
-            )
-        }
-
         let position = currentTime()
         guard isGaplessMode, activeTrackIndex < gaplessTracks.count else {
             return TrackProgress(position: position, duration: duration(), albumPosition: position)
         }
         let track = gaplessTracks[activeTrackIndex]
         let trackDuration = track.duration > 0 ? track.duration : duration()
-        return TrackProgress(position: position, duration: trackDuration, albumPosition: position)
+        let albumPosition = track.startTime + position
+        return TrackProgress(
+            position: position,
+            duration: trackDuration,
+            albumPosition: albumPosition
+        )
     }
 
     public func seekToTrack(index: Double) {
@@ -152,23 +129,8 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         guard idx >= 0, idx < size else { return }
         cancelTransitionFade(restoreVolume: true)
         let wasPlaying = isPlaying() || pendingAutoPlay
-        let changed = activeTrackIndex != idx
         activeTrackIndex = idx
         legacyIndex = idx
-
-        if isContinuousAlbum {
-            let start = gaplessTracks[idx].startTime
-            seekAbsolute(seconds: start) {
-                if wasPlaying {
-                    self.play()
-                }
-            }
-            updateNowPlayingForActiveTrack()
-            if changed {
-                activeTrackChangedListeners.values.forEach { $0() }
-            }
-            return
-        }
 
         if isGaplessMode {
             setupQueuePlayer(startingAt: idx, autoPlay: wasPlaying)
@@ -181,11 +143,6 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     public func skipToNextTrack() {
         guard isGaplessMode, activeTrackIndex + 1 < gaplessTracks.count else { return }
-        if isContinuousAlbum {
-            seekToTrack(index: Double(activeTrackIndex + 1))
-            play()
-            return
-        }
         advanceQueueToNextTrack()
     }
 
@@ -198,9 +155,6 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             seek(seconds: 0)
         } else if activeTrackIndex > 0 {
             seekToTrack(index: Double(activeTrackIndex - 1))
-            if isContinuousAlbum {
-                play()
-            }
         } else {
             seek(seconds: 0)
         }
@@ -210,7 +164,6 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     public func load(urlString: String) {
         isGaplessMode = false
-        isContinuousAlbum = false
         gaplessTracks = []
         album = nil
         teardownQueuePlayer()
@@ -228,7 +181,6 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     public func setQueueUrls(urls: [String], startIndex: Double) {
         isGaplessMode = false
-        isContinuousAlbum = false
         gaplessTracks = []
         album = nil
         teardownQueuePlayer()
@@ -631,6 +583,11 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         queuePlayer ?? player
     }
 
+    /// Crossfade is for legacy URL queues only — gapless album mode keeps volume at 1.0 through handoffs.
+    private var crossfadeEnabled: Bool {
+        !isGaplessMode && crossfadeDurationSeconds > 0
+    }
+
     private func mapState() -> String {
         if let item = activePlayer.currentItem, item.status == .failed {
             return "error"
@@ -680,15 +637,33 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         queuePlayer?.removeAllItems()
         queuePlayer = nil
         allQueueItems = []
-        prerolledItem = nil
+        prerolledItems = []
     }
 
-    private func makePlayerItem(url: URL) -> AVPlayerItem {
-        let item = AVPlayerItem(url: url)
+    private func makePlayerItem(url: URL, trackIndex: Int? = nil) -> AVPlayerItem {
+        let asset = AVURLAsset(
+            url: url,
+            options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+        )
+        let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = forwardBufferDurationSeconds
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+        item.audioTimePitchAlgorithm = .timeDomain
         if #available(iOS 15.0, *) {
             item.startsOnFirstEligibleVariant = true
+        }
+        if let trackIndex,
+           isGaplessMode,
+           gaplessTracks.indices.contains(trackIndex)
+        {
+            let track = gaplessTracks[trackIndex]
+            if track.duration > 0 {
+                // End at catalog duration to avoid AAC remainder/priming overlap at boundaries.
+                item.forwardPlaybackEndTime = CMTime(
+                    seconds: track.duration,
+                    preferredTimescale: gaplessAudioSampleRate
+                )
+            }
         }
         return item
     }
@@ -712,14 +687,22 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         player.pause()
         player.replaceCurrentItem(with: nil)
 
-        allQueueItems = queueUrls.map { makePlayerItem(url: $0) }
+        allQueueItems = queueUrls.enumerated().map { index, url in
+            makePlayerItem(url: url, trackIndex: isGaplessMode ? index : nil)
+        }
         guard start < allQueueItems.count else { return }
 
         let queuedItems = Array(allQueueItems[start...])
-        let qp = AVQueuePlayer(items: queuedItems)
+        let qp = AVQueuePlayer()
         qp.actionAtItemEnd = .advance
         qp.automaticallyWaitsToMinimizeStalling = false
         qp.volume = preservedVolume
+
+        var previousItem: AVPlayerItem?
+        for item in queuedItems {
+            qp.insert(item, after: previousItem)
+            previousItem = item
+        }
 
         queuePlayer = qp
         activeTrackIndex = start
@@ -733,6 +716,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
         if isGaplessMode {
             updateNowPlayingForActiveTrack()
+            prerollUpcomingGaplessItems(on: qp)
         }
 
         if autoPlay, qp.currentItem?.status == .readyToPlay {
@@ -751,8 +735,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         isFadingOut = false
 
         if let qp = queuePlayer, qp.items().count > 1 {
-            prerolledItem = nil
-            pendingFadeIn = crossfadeDurationSeconds > 0 && !isMuted
+            pendingFadeIn = crossfadeEnabled && !isMuted
             if pendingFadeIn {
                 qp.volume = 0
             } else {
@@ -774,7 +757,6 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             guard let self = self else { return }
 
             self.observeCurrentItemStatus(qp.currentItem)
-            self.prerolledItem = nil
 
             guard let idx = self.queueIndex(for: qp.currentItem) else { return }
             let changed = self.activeTrackIndex != idx
@@ -782,6 +764,8 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             self.legacyIndex = idx
             if self.isGaplessMode {
                 self.updateNowPlayingForActiveTrack()
+                self.maintainGaplessPlayback(on: qp)
+                self.prerollUpcomingGaplessItems(on: qp)
             }
             if changed {
                 if self.pendingFadeIn || self.isFadingOut {
@@ -802,6 +786,9 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             case .readyToPlay:
                 self.startPlaybackIfReady()
                 self.prebufferUpcomingItemIfNeeded()
+                if self.isGaplessMode, let qp = self.queuePlayer {
+                    self.maintainGaplessPlayback(on: qp)
+                }
                 self.emitState(self.mapState())
             case .failed:
                 self.pendingAutoPlay = false
@@ -866,6 +853,8 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothHFP, .allowBluetoothA2DP])
+            // Align IO buffer with 44.1 kHz frame size for tighter handoffs between queued items.
+            try session.setPreferredIOBufferDuration(1024.0 / Double(gaplessAudioSampleRate))
             try session.setActive(true)
         } catch {
             print("Audio session error:", error.localizedDescription)
@@ -909,7 +898,6 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         }
         prebufferTimeObserver = nil
         prebufferObserverPlayer = nil
-        prerolledItem = nil
     }
 
     @objc private func handleInterruption(notification: Notification) {
@@ -929,10 +917,13 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         guard let finishedItem = notification.object as? AVPlayerItem else { return }
 
         if queuePlayer != nil {
-            guard finishedItem == queuePlayer?.currentItem else { return }
+            guard allQueueItems.contains(where: { $0 === finishedItem }) else { return }
             trackEndListeners.values.forEach { $0() }
             if queuePlayer?.currentItem == nil {
                 handleQueueEndOrRepeat()
+            } else if isGaplessMode, let qp = queuePlayer {
+                maintainGaplessPlayback(on: qp)
+                prerollUpcomingGaplessItems(on: qp)
             }
             return
         }
@@ -961,7 +952,10 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         removePrebufferTimeObserver()
         guard let qp = queuePlayer else { return }
 
-        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        let interval = CMTime(
+            seconds: isGaplessMode ? 0.1 : 0.5,
+            preferredTimescale: 600
+        )
         prebufferTimeObserver = qp.addPeriodicTimeObserver(forInterval: interval, queue: .main) {
             [weak self] _ in
             self?.prebufferUpcomingItemIfNeeded()
@@ -991,7 +985,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         guard duration.isFinite, duration > 0 else { return }
         let remaining = duration - position
 
-        if crossfadeDurationSeconds > 0,
+        if crossfadeEnabled,
            !isFadingOut,
            !isMuted,
            remaining.isFinite,
@@ -1002,16 +996,53 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             beginFadeOutBeforeAdvance(duration: min(crossfadeDurationSeconds, max(0.05, remaining)))
         }
 
-        if prerolledItem === nextItem, nextItem.status == .readyToPlay { return }
+        if prerolledItems.contains(ObjectIdentifier(nextItem)), nextItem.status == .readyToPlay {
+            return
+        }
 
         let shouldPreroll = nextItem.status != .readyToPlay
+            || isGaplessMode
             || (remaining.isFinite && remaining <= prebufferLeadTimeSeconds)
 
         guard shouldPreroll else { return }
 
-        prerolledItem = nextItem
-        nextItem.canUseNetworkResourcesForLiveStreamingWhilePaused = true
-        nextItem.preferredForwardBufferDuration = forwardBufferDurationSeconds
+        prerollQueueItem(nextItem)
+    }
+
+    private func prerollUpcomingGaplessItems(on qp: AVQueuePlayer) {
+        guard isGaplessMode else { return }
+
+        let queuedItems = qp.items()
+        guard queuedItems.count >= 2,
+              let currentItem = qp.currentItem,
+              let currentQueueIndex = queuedItems.firstIndex(where: { $0 === currentItem })
+        else { return }
+
+        for nextItem in queuedItems[(currentQueueIndex + 1)...] {
+            prerollQueueItem(nextItem)
+        }
+    }
+
+    private func maintainGaplessPlayback(on qp: AVQueuePlayer) {
+        guard isGaplessMode, playWhenReadyFlag || pendingAutoPlay else { return }
+        guard qp.currentItem?.status == .readyToPlay else { return }
+        if qp.rate == 0 {
+            qp.rate = playbackRate
+        }
+    }
+
+    /// Load the upcoming item's HLS pipeline before the current track ends.
+    private func prerollQueueItem(_ item: AVPlayerItem) {
+        let itemID = ObjectIdentifier(item)
+        guard !prerolledItems.contains(itemID) else { return }
+        prerolledItems.insert(itemID)
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+        item.preferredForwardBufferDuration = forwardBufferDurationSeconds
+        item.seek(
+            to: .zero,
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { _ in }
     }
 
     /// Soft volume duck: fade current out, let AVQueuePlayer advance, fade next in.
@@ -1026,7 +1057,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     }
 
     private func beginFadeInAfterAdvance() {
-        guard crossfadeDurationSeconds > 0, !isMuted else {
+        guard crossfadeEnabled, !isMuted else {
             pendingFadeIn = false
             isFadingOut = false
             activePlayer.volume = previousVolume

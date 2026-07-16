@@ -69,7 +69,6 @@ function X() {
     TrackPlayer.setupPlayer().then(() =>
       TrackPlayer.updateOptions({
         progressUpdateEventInterval: 1,
-        crossfadeDuration: 0.18,
       })
     );
   }, []);

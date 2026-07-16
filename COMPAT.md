@@ -28,7 +28,7 @@ import TrackPlayer, { Event, State, loadAlbum } from 'react-native-my-native-aud
 
 - `loadAlbum(album, tracks)` — gapless album helper (per-track HLS playlist)
 - `loadHls`, `setTrackMap`, `seekToTrack`, `getTrackProgress`
-- `updateOptions({ crossfadeDuration })` / `setCrossfadeDuration` — soft volume dip through queued transitions (fade out → advance → fade in). Avoids dual HLS players (clicks). `0` disables. Default `0.18`s on iOS; Android stub.
+- `updateOptions({ crossfadeDuration })` / `setCrossfadeDuration` — soft volume dip through legacy URL queue transitions (fade out → advance → fade in). `0` disables (default). **Not applied in gapless `loadAlbum` mode** — use `0` for pure gapless handoffs.
 - Legacy sync helpers: `play()` / `pause()` / `seek()` (non-promise) still exported for older example code
 
 ## Stubbed / accepted but limited
