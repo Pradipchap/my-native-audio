@@ -25,5 +25,10 @@ Pod::Spec.new do |s|
   load 'nitrogen/generated/ios/MyNativeAudio+autolinking.rb'
   add_nitrogen_files(s)
 
+  current_xcconfig = s.attributes_hash['pod_target_xcconfig'] || {}
+  s.pod_target_xcconfig = current_xcconfig.merge({
+    'HEADER_SEARCH_PATHS' => '$(inherited) "${PODS_TARGET_SRCROOT}/nitrogen/generated/shared/c++" "${PODS_TARGET_SRCROOT}/nitrogen/generated/ios/c++"',
+  })
+
   install_modules_dependencies(s)
 end

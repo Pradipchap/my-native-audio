@@ -12,7 +12,7 @@ import {
 import type { ITrack } from '../../types';
 import CustomIcon from './CustomIcon';
 
-interface MusicCardProps extends ITrack {
+interface MusicCardProps extends Omit<ITrack, 'index'> {
   isPlaying?: boolean;
   onPress?: () => void;
   onActionPress: () => void;
