@@ -4,18 +4,13 @@ import {
   StyleSheet,
   FlatList,
   Text,
-  TouchableOpacity,
+  StatusBar,
+  Platform,
+  ActivityIndicator,
+  PermissionsAndroid,
 } from 'react-native';
 
-import TrackPlayer, {
-  Event,
-  duration,
-  getTrackProgress,
-  isPlaying,
-  increaseVolume,
-  decreaseVolume,
-  toggleMute,
-} from 'react-native-my-native-audio';
+import TrackPlayer, { Event, State } from 'react-native-my-native-audio';
 import {
   QueryClient,
   QueryClientProvider,
@@ -33,61 +28,52 @@ import {
 import { useAudioPlayer } from './hooks/use-audio-player';
 import type { ITrack, TracksResponse } from '../types';
 import { toAlbumMetadata, toGaplessTracks, toUiTracks } from '../types';
+import { BottomTabInset } from './constants/theme';
 
-const API_BASE_URL = 'http://192.168.9.48:3456';
+const API_BASE_URL = 'https://pink-floyd-stream.vercel.app';
+const MINI_PLAYER_CLEARANCE = 88 + BottomTabInset;
+const TOP_INSET =
+  Platform.OS === 'ios' ? 56 : (StatusBar.currentHeight ?? 24) + 8;
 
 const client = new QueryClient();
 
-function X() {
+async function ensureNotificationPermission() {
+  if (Platform.OS !== 'android' || Platform.Version < 33) return;
+  try {
+    await PermissionsAndroid.request(
+      PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS
+    );
+  } catch {
+    // Ignore — playback still works; notification may be hidden until granted.
+  }
+}
+
+function TrackListScreen() {
   const set = useSetPlayer();
   const loadedRef = useRef(false);
   const uiTracksRef = useRef<ITrack[]>([]);
   const { loadGaplessAlbum, playTrack } = useAudioPlayer();
   const currentTrackPlaying = useGetIsPlaying();
   const currentTrack = useGetCurrentTrack();
-  const [time, setTime] = useState(0);
-  const [total, setTotal] = useState(0);
-  const [playing, setIsPlaying] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const { data } = useQuery({
+  const { data, isLoading, isError } = useQuery({
     queryKey: ['tracks'],
     queryFn: async () => {
-      try {
-        const response = await axios.get<TracksResponse>(
-          `${API_BASE_URL}/tracks`
-        );
-        return response.data;
-      } catch (e: any) {
-        console.log('tracks fetch error:', e?.message);
-        throw e;
-      }
+      const response = await axios.get<TracksResponse>(
+        `${API_BASE_URL}/tracks`
+      );
+      return response.data;
     },
   });
 
   useEffect(() => {
+    ensureNotificationPermission();
     TrackPlayer.setupPlayer().then(() =>
       TrackPlayer.updateOptions({
         progressUpdateEventInterval: 1,
       })
     );
-  }, []);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      try {
-        const progress = getTrackProgress();
-        const playState = isPlaying();
-
-        setTime(progress.position);
-        setTotal(progress.duration);
-        setIsPlaying(playState);
-      } catch (e) {
-        console.log('Error fetching audio info:', e);
-      }
-    }, 500);
-
-    return () => clearInterval(interval);
   }, []);
 
   useEffect(() => {
@@ -108,9 +94,11 @@ function X() {
     );
 
     loadedRef.current = true;
-  }, [data, loadGaplessAlbum, set]);
+  }, [data, loadGaplessAlbum]);
 
   useEffect(() => {
+    // Transport remotes live in playback-service.ts (registered from index.js).
+    // App only syncs UI state — never loadAlbum / setQueue from remotes.
     const subs = [
       TrackPlayer.addEventListener(
         Event.PlaybackActiveTrackChanged,
@@ -126,22 +114,19 @@ function X() {
           }
         }
       ),
+      TrackPlayer.addEventListener(Event.PlaybackState, ({ state }) => {
+        if (state === State.Playing) {
+          set({ isPlaying: true });
+        } else if (
+          state === State.Paused ||
+          state === State.Stopped ||
+          state === State.Ended
+        ) {
+          set({ isPlaying: false });
+        }
+      }),
       TrackPlayer.addEventListener(Event.PlaybackQueueEnded, () => {
         set({ isPlaying: false });
-      }),
-      TrackPlayer.addEventListener(Event.RemotePlay, () => {
-        TrackPlayer.play();
-        set({ isPlaying: true });
-      }),
-      TrackPlayer.addEventListener(Event.RemotePause, () => {
-        TrackPlayer.pause();
-        set({ isPlaying: false });
-      }),
-      TrackPlayer.addEventListener(Event.RemoteNext, () => {
-        TrackPlayer.skipToNext();
-      }),
-      TrackPlayer.addEventListener(Event.RemotePrevious, () => {
-        TrackPlayer.skipToPrevious();
       }),
     ];
 
@@ -150,42 +135,51 @@ function X() {
     };
   }, [set]);
 
-  if (error) {
+  if (error || isError) {
     return (
-      <View style={styles.container}>
-        <Text style={styles.error}>{error}</Text>
+      <View style={[styles.container, styles.centered]}>
+        <Text style={styles.error}>
+          {error ?? 'Could not load tracks. Is the music server running?'}
+        </Text>
       </View>
     );
   }
 
+  const tracks = data ? toUiTracks(data.tracks, data.album) : [];
+  const albumTitle = data?.album?.title ?? 'Library';
+
   return (
     <View style={styles.container}>
-      <Text>
-        isPlaying:{playing.toString()} trackTime: {time.toFixed(1)} /{' '}
-        {total.toFixed(1)} albumDuration: {duration().toFixed(1)}
-      </Text>
-      <TouchableOpacity onPress={() => increaseVolume()}>
-        <Text>increase volume</Text>
-      </TouchableOpacity>
-      <TouchableOpacity onPress={() => decreaseVolume()}>
-        <Text>decrease volume</Text>
-      </TouchableOpacity>
-      <TouchableOpacity onPress={() => toggleMute()}>
-        <Text>toggle mute</Text>
-      </TouchableOpacity>
-      <FlatList
-        showsVerticalScrollIndicator={false}
-        data={data ? toUiTracks(data.tracks, data.album) : []}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item }) => (
-          <MusicCard
-            isPlaying={currentTrackPlaying && currentTrack?.id === item.id}
-            onPress={() => playTrack(item)}
-            onActionPress={() => {}}
-            {...item}
-          />
-        )}
-      />
+      <StatusBar barStyle="dark-content" backgroundColor="#f7f7f8" />
+      <View style={styles.header}>
+        <Text style={styles.headerEyebrow}>Now playing</Text>
+        <Text style={styles.headerTitle} numberOfLines={1}>
+          {albumTitle}
+        </Text>
+      </View>
+
+      {isLoading ? (
+        <View style={styles.centered}>
+          <ActivityIndicator size="large" color="#1DB954" />
+        </View>
+      ) : (
+        <FlatList
+          showsVerticalScrollIndicator={false}
+          data={tracks}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={styles.listContent}
+          ListEmptyComponent={
+            <Text style={styles.empty}>No tracks available.</Text>
+          }
+          renderItem={({ item }) => (
+            <MusicCard
+              isPlaying={currentTrackPlaying && currentTrack?.id === item.id}
+              onPress={() => playTrack(item)}
+              {...item}
+            />
+          )}
+        />
+      )}
     </View>
   );
 }
@@ -193,22 +187,62 @@ function X() {
 export default function App() {
   return (
     <QueryClientProvider client={client}>
-      <X />
-      <BottomSheet />
-      <MiniPlayer />
+      <View style={styles.root}>
+        <TrackListScreen />
+        <MiniPlayer />
+        <BottomSheet />
+      </View>
     </QueryClientProvider>
   );
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    backgroundColor: '#f7f7f8',
+  },
   container: {
     flex: 1,
+    backgroundColor: '#f7f7f8',
+    paddingTop: TOP_INSET,
+  },
+  centered: {
+    flex: 1,
     justifyContent: 'center',
-    marginTop: 100,
+    alignItems: 'center',
+    paddingHorizontal: 24,
+  },
+  header: {
+    paddingHorizontal: 20,
+    paddingBottom: 12,
+  },
+  headerEyebrow: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#60646C',
+    letterSpacing: 0.2,
+    marginBottom: 4,
+  },
+  headerTitle: {
+    fontSize: 28,
+    fontWeight: '800',
+    color: '#1a1a1a',
+    letterSpacing: -0.6,
+  },
+  listContent: {
+    paddingBottom: MINI_PLAYER_CLEARANCE,
+    paddingTop: 4,
+  },
+  empty: {
+    textAlign: 'center',
+    color: '#60646C',
+    marginTop: 48,
+    fontSize: 15,
   },
   error: {
-    color: 'red',
-    padding: 16,
+    color: '#FF3B30',
+    fontSize: 15,
+    lineHeight: 22,
     textAlign: 'center',
   },
 });

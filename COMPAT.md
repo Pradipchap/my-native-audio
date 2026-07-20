@@ -22,7 +22,19 @@ import TrackPlayer, { Event, State, loadAlbum } from 'react-native-my-native-aud
 | Events | `PlaybackState`, `PlaybackActiveTrackChanged`, `PlaybackTrackChanged`, `PlaybackQueueEnded`, `PlaybackProgressUpdated`, `PlaybackError`, `PlaybackPlayWhenReadyChanged`, `RemotePlay`, `RemotePause`, `RemoteStop`, `RemoteNext`, `RemotePrevious`, `RemoteSeek` |
 | Hooks | `useProgress`, `usePlaybackState`, `useActiveTrack`, `useTrackPlayerEvents` |
 | Media types | HLS (`.m3u8`), progressive `http(s)` mp3/mp4, `file://` / absolute paths, Android `content://` |
-| Notifications | Android `MediaSessionService` + iOS `MPRemoteCommandCenter` / Now Playing |
+| Notifications | Android `MediaSessionService` MediaStyle notification (artwork, progress, play/pause/next/prev, tap-to-open) + iOS `MPRemoteCommandCenter` / Now Playing (artwork, scrub, play/pause/next/prev) |
+
+### Gapless-safe remotes
+
+Lock-screen and notification controls call **in-queue transport only** (`next` / `previous` / `play` / `pause` / `seek`). They do **not** rebuild the playlist via `loadAlbum`, `setQueue`, or `reset`. Metadata updates (`updateNowPlayingMetadata`) refresh title/artist/artwork/duration only.
+
+Register an RNTP-style headless service before `setupPlayer`:
+
+```ts
+TrackPlayer.registerPlaybackService(() => require('./playback-service'));
+```
+
+Native already advances the gapless queue on remote next/prev; JS handlers should not call `skipToNext` / `skipToPrevious` again (that would double-skip).
 
 ## Extensions (not in stock RNTP)
 
@@ -35,7 +47,7 @@ import TrackPlayer, { Event, State, loadAlbum } from 'react-native-my-native-aud
 
 | API | Notes |
 |---|---|
-| `updateOptions.capabilities` | Accepted for API parity; remote buttons always enable play/pause/next/prev |
+| `updateOptions.capabilities` / `compactCapabilities` / `notificationCapabilities` | Accepted for API parity; remote buttons always enable play/pause/next/prev/seek |
 | `PlayerOptions` buffer/cache fields | Accepted, not applied to native engines yet |
 | Asset `require()` URLs (`number`) | Prefer resolved URI strings; numeric Metro assets are not auto-resolved |
 
@@ -46,3 +58,4 @@ import TrackPlayer, { Event, State, loadAlbum } from 'react-native-my-native-aud
 - DRM
 - Built-in download/cache manager (play downloaded files via `file://` yourself)
 - Sleep timer
+- Like/dislike / jump forward-back notification actions

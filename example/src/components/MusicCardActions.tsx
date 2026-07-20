@@ -2,7 +2,6 @@ import React from 'react';
 import {
   Animated,
   Image,
-  type ImageSourcePropType,
   Pressable,
   StyleSheet,
   Text,
@@ -15,7 +14,6 @@ import CustomIcon from './CustomIcon';
 interface MusicCardProps extends Omit<ITrack, 'index'> {
   isPlaying?: boolean;
   onPress?: () => void;
-  onActionPress: () => void;
   index?: number;
 }
 
@@ -23,10 +21,8 @@ const MusicCard: React.FC<MusicCardProps> = ({
   title,
   artist,
   thumbnail,
-  onActionPress,
   isPlaying = false,
   onPress,
-  index = 0,
 }) => {
   const scaleAnim = React.useRef(new Animated.Value(1)).current;
   const rotateAnim = React.useRef(new Animated.Value(0)).current;
@@ -62,7 +58,7 @@ const MusicCard: React.FC<MusicCardProps> = ({
       rotateAnim.setValue(0);
       Animated.timing(rotateAnim, { useNativeDriver: true, toValue: 4 }).stop();
     }
-  }, [isPlaying]);
+  }, [isPlaying, rotateAnim]);
 
   const rotateInterpolate = rotateAnim.interpolate({
     inputRange: [0, 1],
@@ -71,16 +67,10 @@ const MusicCard: React.FC<MusicCardProps> = ({
 
   return (
     <Animated.View
-      style={[
-        styles.shadowContainer,
-        {
-          transform: [{ scale: scaleAnim }],
-          opacity: index * 0.03 + 0.94,
-        },
-      ]}
+      style={[styles.shadowContainer, { transform: [{ scale: scaleAnim }] }]}
     >
       <Pressable
-        onPress={onActionPress}
+        onPress={onPress}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
         style={({ pressed }) => [styles.container, pressed && styles.pressed]}
@@ -93,8 +83,11 @@ const MusicCard: React.FC<MusicCardProps> = ({
             ]}
           >
             <Image
-              source={thumbnail as ImageSourcePropType}
+              source={{ uri: thumbnail as string }}
               style={styles.rotatingImage}
+              height={56}
+              width={56}
+              resizeMode="cover"
             />
           </Animated.View>
 
@@ -116,137 +109,108 @@ const MusicCard: React.FC<MusicCardProps> = ({
               {title}
             </Text>
 
-            {artist && (
+            {artist ? (
               <Text numberOfLines={1} style={styles.artist}>
                 {artist}
               </Text>
-            )}
+            ) : null}
           </View>
         </View>
 
-        <TouchableOpacity onPress={onPress}>
-          <Animated.View
+        <TouchableOpacity
+          onPress={onPress}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel={isPlaying ? 'Pause' : 'Play'}
+        >
+          <View
             style={[styles.actionButton, isPlaying && styles.playingButton]}
           >
             <CustomIcon
               name={isPlaying ? 'Pause' : 'Play'}
               size={20}
-              color={'white'}
+              color="white"
             />
-
-            {isPlaying && (
-              <View style={styles.rippleEffect}>
-                <View style={styles.rippleCircle} />
-              </View>
-            )}
-          </Animated.View>
+          </View>
         </TouchableOpacity>
-
-        <View style={styles.gradientOverlay} />
       </Pressable>
     </Animated.View>
   );
 };
 
 export default MusicCard;
+
 const styles = StyleSheet.create({
   shadowContainer: {
-    marginHorizontal: 10,
-    marginVertical: 8,
-    borderRadius: 20,
+    marginHorizontal: 16,
+    marginVertical: 6,
+    borderRadius: 16,
     shadowColor: '#000',
-    shadowOffset: {
-      width: 0,
-      height: 2,
-    },
-    shadowOpacity: 0.1,
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.08,
     shadowRadius: 8,
-    elevation: 5,
+    elevation: 3,
     backgroundColor: 'transparent',
   },
-
   container: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 15,
-    borderRadius: 20,
+    padding: 12,
+    borderRadius: 16,
     width: '100%',
-    backgroundColor: 'rgba(255, 255, 255, 0.95)',
+    backgroundColor: '#ffffff',
     overflow: 'hidden',
-    minHeight: 88,
+    minHeight: 80,
   },
-
   pressed: {
-    backgroundColor: 'rgba(29, 185, 84, 0.05)',
+    backgroundColor: 'rgba(29, 185, 84, 0.06)',
   },
-  image: {
-    width: 100,
-    height: 100,
-    alignSelf: 'center',
-  },
-
   imageWrapper: {
-    width: 64,
-    height: 64,
+    width: 56,
+    height: 56,
     borderRadius: 12,
     overflow: 'hidden',
     position: 'relative',
   },
-
   imageContainer: {
     width: '100%',
     height: '100%',
     borderRadius: 12,
   },
-
   rotatingImage: {
     width: '100%',
     height: '100%',
   },
-
   imageOverlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: 'rgba(0, 0, 0, 0.1)',
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0, 0, 0, 0.06)',
     borderRadius: 12,
   },
-
   playingIndicator: {
     position: 'absolute',
-    top: 8,
-    right: 8,
+    top: 6,
+    right: 6,
     width: 8,
     height: 8,
     justifyContent: 'center',
     alignItems: 'center',
+    zIndex: 1,
   },
-
   pulsingDot: {
     width: 6,
     height: 6,
     borderRadius: 3,
     backgroundColor: '#1DB954',
-    shadowColor: '#1DB954',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.8,
-    shadowRadius: 4,
-    elevation: 4,
   },
-
   infoContainer: {
     flex: 1,
-    marginLeft: 16,
+    marginLeft: 14,
     justifyContent: 'center',
   },
-
   textContainer: {
     flex: 1,
     justifyContent: 'center',
   },
-
   title: {
     fontSize: 16,
     fontWeight: '700',
@@ -254,37 +218,16 @@ const styles = StyleSheet.create({
     marginBottom: 4,
     color: '#1a1a1a',
   },
-
   playingTitle: {
     color: '#1DB954',
     fontWeight: '800',
   },
-
   artist: {
     fontSize: 13,
     color: '#666',
     fontWeight: '500',
     letterSpacing: -0.2,
   },
-
-  progressContainer: {
-    marginTop: 8,
-  },
-
-  progressBar: {
-    height: 2,
-    backgroundColor: 'rgba(0, 0, 0, 0.1)',
-    borderRadius: 1,
-    overflow: 'hidden',
-  },
-
-  progressFill: {
-    height: '100%',
-    width: '30%',
-    backgroundColor: '#1DB954',
-    borderRadius: 1,
-  },
-
   actionButton: {
     width: 44,
     height: 44,
@@ -292,43 +235,9 @@ const styles = StyleSheet.create({
     backgroundColor: '#1DB954',
     alignItems: 'center',
     justifyContent: 'center',
-    marginLeft: 12,
-    shadowColor: '#1DB954',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
-    shadowRadius: 4,
-    elevation: 3,
+    marginLeft: 8,
   },
-
   playingButton: {
     backgroundColor: '#FF3B30',
-  },
-
-  rippleEffect: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-
-  rippleCircle: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    borderWidth: 1.5,
-    borderColor: 'rgba(255, 59, 48, 0.3)',
-  },
-
-  gradientOverlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    borderRadius: 20,
-    pointerEvents: 'none',
   },
 });

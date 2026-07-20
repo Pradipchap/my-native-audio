@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, TouchableOpacity, Animated, Easing } from 'react-native';
 import { ThemedView } from './themed-view';
 import { useBottomPlayerSheetStore } from '../store/player-bottom-sheet-store';
+import { BottomTabInset } from '../constants/theme';
 
 export function BottomSheet() {
   const duration = 500;
@@ -16,7 +17,7 @@ export function BottomSheet() {
 
   useEffect(() => {
     if (isPlayerVisible) {
-      setBackdropZIndex(1);
+      setBackdropZIndex(20);
 
       Animated.parallel([
         Animated.timing(translateY, {
@@ -34,7 +35,7 @@ export function BottomSheet() {
     } else {
       Animated.parallel([
         Animated.timing(translateY, {
-          toValue: sheetHeight * 2,
+          toValue: Math.max(sheetHeight, 400) * 1.2,
           duration,
           easing: Easing.in(Easing.ease),
           useNativeDriver: true,
@@ -48,11 +49,12 @@ export function BottomSheet() {
         setBackdropZIndex(-1);
       });
     }
-  }, [isPlayerVisible, sheetHeight]);
+  }, [isPlayerVisible, sheetHeight, translateY, backdropOpacity]);
 
   return (
     <>
       <Animated.View
+        pointerEvents={isPlayerVisible ? 'auto' : 'none'}
         style={[
           sheetStyles.backdrop,
           {
@@ -63,6 +65,7 @@ export function BottomSheet() {
       >
         <TouchableOpacity
           style={styles.flex}
+          activeOpacity={1}
           onPress={() => {
             setShowPlayerSheet({ isPlayerVisible: false, children: null });
           }}
@@ -73,7 +76,9 @@ export function BottomSheet() {
         onLayout={(e) => {
           const h = e.nativeEvent.layout.height;
           setSheetHeight(h);
-          translateY.setValue(isPlayerVisible ? 0 : h * 2);
+          if (!isPlayerVisible) {
+            translateY.setValue(h * 1.2);
+          }
         }}
         style={[
           sheetStyles.sheet,
@@ -83,12 +88,7 @@ export function BottomSheet() {
         ]}
       >
         <ThemedView
-          style={{
-            height: '100%',
-            width: '100%',
-            borderRadius: 10,
-            paddingVertical: 10,
-          }}
+          style={[sheetStyles.sheetInner, { paddingBottom: BottomTabInset }]}
         >
           {children}
         </ThemedView>
@@ -99,59 +99,33 @@ export function BottomSheet() {
 
 const sheetStyles = StyleSheet.create({
   sheet: {
-    // height: 150,
     width: '100%',
     position: 'absolute',
     bottom: 0,
-    borderTopRightRadius: 20,
-    borderTopLeftRadius: 20,
-    zIndex: 2,
-    alignItems: 'center',
-    justifyContent: 'center',
+    borderTopRightRadius: 28,
+    borderTopLeftRadius: 28,
+    zIndex: 60,
+    overflow: 'hidden',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: -4 },
+    shadowOpacity: 0.12,
+    shadowRadius: 16,
+    elevation: 60,
+  },
+  sheetInner: {
+    width: '100%',
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    paddingTop: 8,
   },
   backdrop: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: 'rgba(0, 0, 0, 0.3)',
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0, 0, 0, 0.4)',
   },
 });
 
 const styles = StyleSheet.create({
   flex: {
     flex: 1,
-  },
-  container: {
-    flex: 1,
-    height: 250,
-  },
-  buttonContainer: {
-    marginTop: 16,
-    display: 'flex',
-    flexDirection: 'row',
-    width: '100%',
-    justifyContent: 'space-around',
-  },
-  toggleButton: {
-    backgroundColor: '#b58df1',
-    padding: 12,
-    borderRadius: 48,
-  },
-  toggleButtonText: {
-    color: 'white',
-  },
-  safeArea: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    flex: 1,
-  },
-  bottomSheetButton: {
-    display: 'flex',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingBottom: 2,
-  },
-  bottomSheetButtonText: {
-    fontWeight: 600,
-    textDecorationLine: 'underline',
   },
 });
