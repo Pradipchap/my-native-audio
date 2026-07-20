@@ -3,7 +3,6 @@ import { useGetCurrentTrack, usePlayerStore } from '../store/audioStore';
 import {
   getTrackProgress,
   isPlaying,
-  play,
   seek,
 } from 'react-native-my-native-audio';
 
@@ -18,7 +17,6 @@ export const useSeekMusic = () => {
   const currentTrack = useGetCurrentTrack();
   const pendingSeekRef = useRef<number | null>(null);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearPendingSeek = useCallback(() => {
     pendingSeekRef.current = null;
@@ -65,22 +63,9 @@ export const useSeekMusic = () => {
       if (wasPlaying) {
         usePlayerStore.getState().set({ isPlaying: true });
       }
+      // Native preserves play intent through the seek and resumes on its own;
+      // calling play() from JS here only races the async native seek.
       seek(clamped);
-
-      // Do not call play() immediately — races with async native seek and can
-      // leave rate at 0. Retry after HLS/Exo settle.
-      if (resumeTimerRef.current) {
-        clearTimeout(resumeTimerRef.current);
-      }
-      if (wasPlaying) {
-        resumeTimerRef.current = setTimeout(() => {
-          resumeTimerRef.current = null;
-          if (!isPlaying()) {
-            play();
-            usePlayerStore.getState().set({ isPlaying: true });
-          }
-        }, 400);
-      }
 
       if (settleTimerRef.current) {
         clearTimeout(settleTimerRef.current);
@@ -99,9 +84,6 @@ export const useSeekMusic = () => {
     return () => {
       if (settleTimerRef.current) {
         clearTimeout(settleTimerRef.current);
-      }
-      if (resumeTimerRef.current) {
-        clearTimeout(resumeTimerRef.current);
       }
     };
   }, []);

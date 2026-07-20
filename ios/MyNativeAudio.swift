@@ -56,6 +56,8 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     private var artworkLoadTask: URLSessionDataTask?
     private var artworkLoadURL: String = ""
     private var seekGeneration: Int = 0
+    /// Ignore spurious remote pause / rate=0 while HLS seek settles.
+    private var seekGuardUntil: Date = .distantPast
 
     public override init() {
         super.init()
@@ -68,6 +70,10 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     deinit {
         removeObservers()
+    }
+
+    private var isSeekGuarded: Bool {
+        Date() < seekGuardUntil
     }
 
     // MARK: - Gapless
@@ -131,7 +137,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         let size = isGaplessMode ? gaplessTracks.count : queueUrls.count
         guard idx >= 0, idx < size else { return }
         cancelTransitionFade(restoreVolume: true)
-        let wasPlaying = isPlaying() || pendingAutoPlay
+        let wasPlaying = isPlaying() || pendingAutoPlay || playWhenReadyFlag
         activeTrackIndex = idx
         legacyIndex = idx
 
@@ -140,7 +146,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         } else if idx < queueUrls.count {
             setupQueuePlayer(startingAt: idx, autoPlay: wasPlaying)
         }
-        activeTrackChangedListeners.values.forEach { $0() }
+        Array(activeTrackChangedListeners.values).forEach { $0() }
         updateNowPlayingForActiveTrack()
     }
 
@@ -200,7 +206,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             return
         }
         setupQueuePlayer(startingAt: start, autoPlay: false)
-        activeTrackChangedListeners.values.forEach { $0() }
+        Array(activeTrackChangedListeners.values).forEach { $0() }
     }
 
     public func addUrls(urls: [String], insertBeforeIndex: Double) {
@@ -211,7 +217,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         isGaplessMode = false
 
         if queuePlayer != nil || queueUrls.count > 1 {
-            let wasPlaying = isPlaying() || pendingAutoPlay
+            let wasPlaying = isPlaying() || pendingAutoPlay || playWhenReadyFlag
             setupQueuePlayer(startingAt: activeTrackIndex, autoPlay: wasPlaying)
         } else if player.currentItem == nil, !queueUrls.isEmpty {
             setupQueuePlayer(startingAt: 0, autoPlay: false)
@@ -293,10 +299,6 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         pendingAutoPlay = true
         playWhenReadyFlag = true
         startPlaybackIfReady()
-        if activePlayer.currentItem?.status == .readyToPlay {
-            activePlayer.rate = playbackRate
-            activePlayer.play()
-        }
         updateNowPlayingPlaybackState()
         emitState(mapState())
     }
@@ -348,49 +350,36 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     public func seek(seconds: Double) {
         let clamped = max(0, seconds)
         let time = CMTime(seconds: clamped, preferredTimescale: 600)
-        // Capture before seek zeros rate. HLS often cancels the first callback
-        // (finished == false) and may zero rate again during adjust seeks.
-        let wasPlaying =
+        // Capture play intent before the seek (rate may flicker to 0 mid-seek).
+        let shouldResume =
             playWhenReadyFlag || pendingAutoPlay || activePlayer.rate > 0.01
-        if wasPlaying {
+        if shouldResume {
             playWhenReadyFlag = true
             pendingAutoPlay = true
         }
         seekGeneration += 1
         let generation = seekGeneration
-        activePlayer.seek(
-            to: time,
-            toleranceBefore: .zero,
-            toleranceAfter: .zero
-        ) { [weak self] _ in
-            guard let self = self else { return }
-            self.resumePlaybackAfterSeek(generation: generation, wasPlaying: wasPlaying)
-        }
-        // HLS may cancel the completion or zero rate after it — retry briefly.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.resumePlaybackAfterSeek(generation: generation, wasPlaying: wasPlaying)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
-            self?.resumePlaybackAfterSeek(generation: generation, wasPlaying: wasPlaying)
-        }
-    }
+        // Match Android: block remote pause while seek/HLS rebuffer settles.
+        seekGuardUntil = Date().addingTimeInterval(1.8)
 
-    private func resumePlaybackAfterSeek(generation: Int, wasPlaying: Bool) {
-        guard generation == seekGeneration else { return }
-        guard wasPlaying || playWhenReadyFlag || pendingAutoPlay else {
-            updateNowPlayingElapsedTime()
-            updateNowPlayingPlaybackState()
-            return
+        let target = activePlayer
+        // Rapid slider scrubs: drop older in-flight seeks so only the last one lands.
+        target.currentItem?.cancelPendingSeeks()
+        target.seek(
+            to: time,
+            toleranceBefore: .positiveInfinity,
+            toleranceAfter: .positiveInfinity
+        ) { [weak self] _ in
+            guard let self = self, generation == self.seekGeneration else { return }
+            if shouldResume {
+                // AVPlayer is configured to wait for enough HLS data, then resume.
+                // One owner (native) and one play call avoids delayed pause/restart races.
+                self.play()
+            }
+            self.updateNowPlayingElapsedTime()
+            self.updateNowPlayingPlaybackState()
+            self.emitState(self.mapState())
         }
-        playWhenReadyFlag = true
-        pendingAutoPlay = true
-        if activePlayer.currentItem?.status == .readyToPlay || activePlayer.currentItem != nil {
-            activePlayer.rate = playbackRate
-            activePlayer.play()
-        }
-        updateNowPlayingElapsedTime()
-        updateNowPlayingPlaybackState()
-        emitState(mapState())
     }
 
     public func isPlaying() -> Bool {
@@ -547,8 +536,18 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         artworkUrl: String,
         duration: Double
     ) {
+        updateRemoteCommandAvailability()
         nowPlayingInfo[MPMediaItemPropertyTitle] = title
         nowPlayingInfo[MPMediaItemPropertyArtist] = artist
+        let queueCount = isGaplessMode ? gaplessTracks.count : queueUrls.count
+        if queueCount > 0 {
+            nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackQueueCount] = queueCount
+            nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackQueueIndex] =
+                min(max(0, activeTrackIndex), queueCount - 1)
+        } else {
+            nowPlayingInfo.removeValue(forKey: MPNowPlayingInfoPropertyPlaybackQueueCount)
+            nowPlayingInfo.removeValue(forKey: MPNowPlayingInfoPropertyPlaybackQueueIndex)
+        }
         if duration > 0 {
             nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = duration
         } else {
@@ -664,13 +663,13 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     private func emitState(_ state: String) {
         if state == lastState { return }
         lastState = state
-        playbackStateListeners.values.forEach { $0() }
+        Array(playbackStateListeners.values).forEach { $0() }
     }
 
     private func emitRemote(_ command: String, value: Double = 0) {
         lastRemoteCommand = command
         lastRemoteValue = value
-        remoteCommandListeners.values.forEach { $0() }
+        Array(remoteCommandListeners.values).forEach { $0() }
     }
 
     private static func resolveURL(_ raw: String) -> URL? {
@@ -755,7 +754,9 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         let queuedItems = Array(allQueueItems[start...])
         let qp = AVQueuePlayer()
         qp.actionAtItemEnd = .advance
-        qp.automaticallyWaitsToMinimizeStalling = false
+        // Let AVFoundation wait for HLS data and resume automatically after seeks.
+        // Upcoming items are already prebuffered, so this remains gapless in practice.
+        qp.automaticallyWaitsToMinimizeStalling = true
         qp.volume = preservedVolume
 
         var previousItem: AVPlayerItem?
@@ -768,6 +769,9 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         activeTrackIndex = start
         legacyIndex = start
         pendingAutoPlay = autoPlay
+        if autoPlay {
+            playWhenReadyFlag = true
+        }
 
         attachTimeObserver(to: qp)
         observeQueuePlayer()
@@ -779,12 +783,11 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             prerollUpcomingGaplessItems(on: qp)
         }
 
-        if autoPlay, qp.currentItem?.status == .readyToPlay {
-            qp.rate = playbackRate
-            qp.play()
-            emitState("playing")
-        } else if autoPlay {
-            emitState("buffering")
+        if autoPlay {
+            startPlaybackIfReady()
+            if pendingAutoPlay {
+                emitState("buffering")
+            }
         }
     }
 
@@ -834,7 +837,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
                 if self.pendingFadeIn || self.isFadingOut {
                     self.beginFadeInAfterAdvance()
                 }
-                self.activeTrackChangedListeners.values.forEach { $0() }
+                Array(self.activeTrackChangedListeners.values).forEach { $0() }
             }
         }
     }
@@ -856,7 +859,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             case .failed:
                 self.pendingAutoPlay = false
                 self.lastErrorMessage = item.error?.localizedDescription ?? "unknown"
-                self.playbackErrorListeners.values.forEach { $0() }
+                Array(self.playbackErrorListeners.values).forEach { $0() }
                 self.emitState("error")
             default:
                 break
@@ -866,6 +869,9 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     private func replaceItem(url: URL, autoPlay: Bool) {
         pendingAutoPlay = autoPlay
+        if autoPlay {
+            playWhenReadyFlag = true
+        }
         teardownQueuePlayer()
         attachTimeObserver(to: player)
         emitState("buffering")
@@ -880,8 +886,11 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         guard let item = activePlayer.currentItem, item.status == .readyToPlay else { return }
 
         pendingAutoPlay = false
-        activePlayer.rate = playbackRate
+        playWhenReadyFlag = true
         activePlayer.play()
+        if playbackRate != 1 {
+            activePlayer.rate = playbackRate
+        }
         updateNowPlayingPlaybackState()
         emitState("playing")
     }
@@ -889,8 +898,9 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     private func advanceToNextQueueUrl() {
         advanceQueueToNextTrack()
         DispatchQueue.main.async { [weak self] in
-            self?.trackEndListeners.values.forEach { $0() }
-            self?.activeTrackChangedListeners.values.forEach { $0() }
+            guard let self else { return }
+            Array(self.trackEndListeners.values).forEach { $0() }
+            Array(self.activeTrackChangedListeners.values).forEach { $0() }
         }
     }
 
@@ -902,12 +912,13 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         case "queue":
             if !queueUrls.isEmpty {
                 setupQueuePlayer(startingAt: 0, autoPlay: true)
-                activeTrackChangedListeners.values.forEach { $0() }
+                Array(activeTrackChangedListeners.values).forEach { $0() }
             }
         default:
             DispatchQueue.main.async { [weak self] in
-                self?.queueEndedListeners.values.forEach { $0() }
-                self?.emitState("ended")
+                guard let self else { return }
+                Array(self.queueEndedListeners.values).forEach { $0() }
+                self.emitState("ended")
             }
         }
     }
@@ -970,9 +981,16 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         else { return }
 
         if type == .began {
-            pause()
+            // Keep playWhenReady so an allowed interruption end can resume.
+            activePlayer.pause()
+            updateNowPlayingPlaybackState()
+            emitState(mapState())
         } else if type == .ended {
-            play()
+            let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+            if options.contains(.shouldResume), playWhenReadyFlag || pendingAutoPlay {
+                play()
+            }
         }
     }
 
@@ -981,7 +999,7 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
         if queuePlayer != nil {
             guard allQueueItems.contains(where: { $0 === finishedItem }) else { return }
-            trackEndListeners.values.forEach { $0() }
+            Array(trackEndListeners.values).forEach { $0() }
             if queuePlayer?.currentItem == nil {
                 handleQueueEndOrRepeat()
             } else if isGaplessMode, let qp = queuePlayer {
@@ -1040,7 +1058,9 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
               let currentQueueIndex = queuedItems.firstIndex(where: { $0 === currentItem })
         else { return }
 
-        let nextItem = queuedItems[currentQueueIndex + 1]
+        let nextIndex = currentQueueIndex + 1
+        guard nextIndex < queuedItems.count else { return }
+        let nextItem = queuedItems[nextIndex]
         guard nextItem.status != .failed else { return }
 
         let duration = CMTimeGetSeconds(currentItem.duration)
@@ -1081,7 +1101,9 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
               let currentQueueIndex = queuedItems.firstIndex(where: { $0 === currentItem })
         else { return }
 
-        for nextItem in queuedItems[(currentQueueIndex + 1)...] {
+        let nextIndex = currentQueueIndex + 1
+        guard nextIndex < queuedItems.count else { return }
+        for nextItem in queuedItems[nextIndex...] {
             prerollQueueItem(nextItem)
         }
     }
@@ -1090,7 +1112,10 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         guard isGaplessMode, playWhenReadyFlag || pendingAutoPlay else { return }
         guard qp.currentItem?.status == .readyToPlay else { return }
         if qp.rate == 0 {
-            qp.rate = playbackRate
+            qp.play()
+            if playbackRate != 1 {
+                qp.rate = playbackRate
+            }
         }
     }
 
@@ -1189,23 +1214,38 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     private func updateNowPlayingElapsedTime() {
         let progress = getTrackProgress()
-        nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = progress.position
+        // iOS disables the Control Center scrubber when duration is missing/zero
+        // or elapsed time falls outside it. Refresh both together from native state.
+        if progress.duration > 0, progress.duration.isFinite {
+            nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = progress.duration
+            nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] =
+                min(max(0, progress.position), progress.duration)
+        } else {
+            nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] =
+                max(0, progress.position)
+        }
+        // Always pair elapsed time with intended rate so Control Center does not flip to paused.
+        let intendingToPlay = isPlaying() || playWhenReadyFlag || pendingAutoPlay
+        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] =
+            intendingToPlay ? Double(playbackRate) : 0.0
+        nowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = Double(playbackRate)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+        MPNowPlayingInfoCenter.default().playbackState =
+            intendingToPlay ? .playing : .paused
     }
 
     private func updateNowPlayingPlaybackState() {
-        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying() ? Double(playbackRate) : 0.0
+        let intendingToPlay = isPlaying() || playWhenReadyFlag || pendingAutoPlay
+        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] =
+            intendingToPlay ? Double(playbackRate) : 0.0
+        nowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = Double(playbackRate)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+        MPNowPlayingInfoCenter.default().playbackState =
+            intendingToPlay ? .playing : .paused
     }
 
     private func setupRemoteCommandCenter() {
-        commandCenter.playCommand.isEnabled = true
-        commandCenter.pauseCommand.isEnabled = true
-        commandCenter.togglePlayPauseCommand.isEnabled = true
-        commandCenter.nextTrackCommand.isEnabled = true
-        commandCenter.previousTrackCommand.isEnabled = true
-        commandCenter.changePlaybackPositionCommand.isEnabled = true
-        commandCenter.stopCommand.isEnabled = true
+        updateRemoteCommandAvailability()
 
         commandCenter.playCommand.addTarget { [weak self] _ in
             self?.emitRemote("play")
@@ -1213,8 +1253,13 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             return .success
         }
         commandCenter.pauseCommand.addTarget { [weak self] _ in
-            self?.emitRemote("pause")
-            self?.pause()
+            guard let self = self else { return .commandFailed }
+            // Spurious pause while seek rate flickers (same issue Android MediaSession guards).
+            if self.isSeekGuarded, self.playWhenReadyFlag || self.pendingAutoPlay {
+                return .success
+            }
+            self.emitRemote("pause")
+            self.pause()
             return .success
         }
         commandCenter.stopCommand.addTarget { [weak self] _ in
@@ -1224,7 +1269,12 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         }
         commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self = self else { return .commandFailed }
-            if self.isPlaying() {
+            if self.isSeekGuarded, self.playWhenReadyFlag || self.pendingAutoPlay {
+                // Mid-seek rate is often 0 — treat as play intent, do not toggle to pause.
+                self.play()
+                return .success
+            }
+            if self.isPlaying() || self.playWhenReadyFlag {
                 self.emitRemote("pause")
                 self.pause()
             } else {
@@ -1250,5 +1300,15 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             self.seek(seconds: e.positionTime)
             return .success
         }
+    }
+
+    private func updateRemoteCommandAvailability() {
+        commandCenter.playCommand.isEnabled = true
+        commandCenter.pauseCommand.isEnabled = true
+        commandCenter.togglePlayPauseCommand.isEnabled = true
+        commandCenter.nextTrackCommand.isEnabled = true
+        commandCenter.previousTrackCommand.isEnabled = true
+        commandCenter.changePlaybackPositionCommand.isEnabled = true
+        commandCenter.stopCommand.isEnabled = true
     }
 }
