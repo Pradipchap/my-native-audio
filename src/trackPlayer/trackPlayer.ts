@@ -85,6 +85,8 @@ function mapNativeState(value: string): State {
 let bridgesAttached = false;
 
 function syncNowPlayingFromActiveTrack() {
+  // Metadata-only path: refreshes notification / Now Playing fields.
+  // Never calls loadAlbum / setQueue / reset — keeps the gapless queue intact.
   const index = Math.max(0, Math.floor(native.getActiveTrackIndex()));
   const track = getQueueCache()[index];
   if (!track) return;
@@ -224,6 +226,8 @@ export async function updateOptions(options: UpdateOptions = {}): Promise<void> 
   if (typeof options.crossfadeDuration === 'number') {
     native.setCrossfadeDuration(Math.max(0, options.crossfadeDuration));
   }
+  // capabilities / compactCapabilities / notificationCapabilities are accepted for
+  // RNTP API parity but not applied yet — remote buttons stay play/pause/next/prev/seek.
 }
 
 export function registerPlaybackService(factory: () => ServiceHandler): void {

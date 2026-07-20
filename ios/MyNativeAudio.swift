@@ -53,6 +53,9 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     private let commandCenter = MPRemoteCommandCenter.shared()
     private var nowPlayingInfo: [String: Any] = [:]
+    private var artworkLoadTask: URLSessionDataTask?
+    private var artworkLoadURL: String = ""
+    private var seekGeneration: Int = 0
 
     public override init() {
         super.init()
@@ -148,12 +151,14 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
 
     public func skipToPreviousTrack() {
         guard isGaplessMode, !gaplessTracks.isEmpty else {
-            previous()
             return
         }
         if currentTime() > 3 {
+            // Restart current track — no queue rebuild.
             seek(seconds: 0)
         } else if activeTrackIndex > 0 {
+            // AVQueuePlayer cannot step backward in-place; rebuild from previous index.
+            // Still gapless mode — does not clear isGaplessMode or call loadAlbum.
             seekToTrack(index: Double(activeTrackIndex - 1))
         } else {
             seek(seconds: 0)
@@ -343,14 +348,49 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
     public func seek(seconds: Double) {
         let clamped = max(0, seconds)
         let time = CMTime(seconds: clamped, preferredTimescale: 600)
+        // Capture before seek zeros rate. HLS often cancels the first callback
+        // (finished == false) and may zero rate again during adjust seeks.
+        let wasPlaying =
+            playWhenReadyFlag || pendingAutoPlay || activePlayer.rate > 0.01
+        if wasPlaying {
+            playWhenReadyFlag = true
+            pendingAutoPlay = true
+        }
+        seekGeneration += 1
+        let generation = seekGeneration
         activePlayer.seek(
             to: time,
-            toleranceBefore: .positiveInfinity,
-            toleranceAfter: .positiveInfinity
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
         ) { [weak self] _ in
-            self?.updateNowPlayingElapsedTime()
-            self?.updateNowPlayingPlaybackState()
+            guard let self = self else { return }
+            self.resumePlaybackAfterSeek(generation: generation, wasPlaying: wasPlaying)
         }
+        // HLS may cancel the completion or zero rate after it — retry briefly.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.resumePlaybackAfterSeek(generation: generation, wasPlaying: wasPlaying)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+            self?.resumePlaybackAfterSeek(generation: generation, wasPlaying: wasPlaying)
+        }
+    }
+
+    private func resumePlaybackAfterSeek(generation: Int, wasPlaying: Bool) {
+        guard generation == seekGeneration else { return }
+        guard wasPlaying || playWhenReadyFlag || pendingAutoPlay else {
+            updateNowPlayingElapsedTime()
+            updateNowPlayingPlaybackState()
+            return
+        }
+        playWhenReadyFlag = true
+        pendingAutoPlay = true
+        if activePlayer.currentItem?.status == .readyToPlay || activePlayer.currentItem != nil {
+            activePlayer.rate = playbackRate
+            activePlayer.play()
+        }
+        updateNowPlayingElapsedTime()
+        updateNowPlayingPlaybackState()
+        emitState(mapState())
     }
 
     public func isPlaying() -> Bool {
@@ -511,17 +551,37 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
         nowPlayingInfo[MPMediaItemPropertyArtist] = artist
         if duration > 0 {
             nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = duration
+        } else {
+            nowPlayingInfo.removeValue(forKey: MPMediaItemPropertyPlaybackDuration)
         }
+
+        // Drop stale artwork immediately when the track (or URL) changes.
+        if artworkUrl != artworkLoadURL {
+            artworkLoadTask?.cancel()
+            artworkLoadTask = nil
+            artworkLoadURL = artworkUrl
+            nowPlayingInfo.removeValue(forKey: MPMediaItemPropertyArtwork)
+        }
+
         if !artworkUrl.isEmpty, let url = URL(string: artworkUrl) {
-            URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-                guard let data = data, let image = UIImage(data: data) else { return }
+            let requested = artworkUrl
+            let task = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+                guard let self = self,
+                      let data = data,
+                      let image = UIImage(data: data),
+                      self.artworkLoadURL == requested
+                else { return }
                 DispatchQueue.main.async {
-                    self?.nowPlayingInfo[MPMediaItemPropertyArtwork] =
+                    guard self.artworkLoadURL == requested else { return }
+                    self.nowPlayingInfo[MPMediaItemPropertyArtwork] =
                         MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = self?.nowPlayingInfo
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo = self.nowPlayingInfo
                 }
-            }.resume()
+            }
+            artworkLoadTask = task
+            task.resume()
         }
+
         updateNowPlayingElapsedTime()
         updateNowPlayingPlaybackState()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
@@ -763,7 +823,10 @@ class MyNativeAudio: HybridMyNativeAudioSpec {
             self.activeTrackIndex = idx
             self.legacyIndex = idx
             if self.isGaplessMode {
+                // Metadata-only refresh — never rebuild the AVQueuePlayer here.
                 self.updateNowPlayingForActiveTrack()
+                self.updateNowPlayingElapsedTime()
+                self.updateNowPlayingPlaybackState()
                 self.maintainGaplessPlayback(on: qp)
                 self.prerollUpcomingGaplessItems(on: qp)
             }

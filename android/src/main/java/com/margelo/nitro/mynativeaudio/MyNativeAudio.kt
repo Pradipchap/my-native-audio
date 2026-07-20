@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -34,6 +35,8 @@ class MyNativeAudio : HybridMyNativeAudioSpec() {
     private var playWhenReadyFlag = false
     private var repeatModeValue = "off"
     private var lastState = "idle"
+    private var seekGuardUntilElapsedMs = 0L
+    private var seekGeneration = 0
 
     private val trackEndListeners = mutableMapOf<UUID, () -> Unit>()
     private val activeTrackChangedListeners = mutableMapOf<UUID, () -> Unit>()
@@ -72,6 +75,11 @@ class MyNativeAudio : HybridMyNativeAudioSpec() {
 
         fun notifyRemote(command: String, value: Double = 0.0) {
             instance?.emitRemote(command, value)
+        }
+
+        /** True briefly after app/notification seeks — MediaSession must not toggle pause. */
+        fun isSeekGuarded(): Boolean {
+            return SystemClock.elapsedRealtime() < (instance?.seekGuardUntilElapsedMs ?: 0L)
         }
 
         fun <T> runOnMainThread(block: () -> T): T {
@@ -558,6 +566,15 @@ class MyNativeAudio : HybridMyNativeAudioSpec() {
 
     override fun seek(seconds: Double) {
         withPlayer { player ->
+            val shouldResume =
+                playWhenReadyFlag || player.playWhenReady || player.isPlaying || pendingPlay
+            seekGeneration += 1
+            val generation = seekGeneration
+            seekGuardUntilElapsedMs = SystemClock.elapsedRealtime() + 1800L
+            if (shouldResume) {
+                playWhenReadyFlag = true
+                pendingPlay = true
+            }
             val positionMs = (seconds.coerceAtLeast(0.0) * 1000).toLong()
             val maxPosition = player.duration.coerceAtLeast(0L)
             if (maxPosition > 0) {
@@ -565,7 +582,33 @@ class MyNativeAudio : HybridMyNativeAudioSpec() {
             } else {
                 player.seekTo(positionMs)
             }
+            resumePlaybackAfterSeek(player, shouldResume, generation)
+            // Exo/HLS may drop playWhenReady or lag after seek — retry.
+            mainHandler.postDelayed({
+                resumePlaybackAfterSeek(sharedPlayerOrNull() ?: return@postDelayed, shouldResume, generation)
+            }, 200)
+            mainHandler.postDelayed({
+                resumePlaybackAfterSeek(sharedPlayerOrNull() ?: return@postDelayed, shouldResume, generation)
+            }, 550)
         }
+    }
+
+    private fun resumePlaybackAfterSeek(
+        player: ExoPlayer,
+        shouldResume: Boolean,
+        generation: Int
+    ) {
+        if (generation != seekGeneration) return
+        if (!shouldResume && !playWhenReadyFlag && !pendingPlay) {
+            emitState(mapPlayerState(player))
+            return
+        }
+        playWhenReadyFlag = true
+        pendingPlay = true
+        player.playWhenReady = true
+        player.play()
+        MusicService.updatePlayWhenReady(true)
+        emitState(mapPlayerState(player))
     }
 
     override fun isPlaying(): Boolean = withPlayerValue { it.isPlaying }
